@@ -1,0 +1,21 @@
+# Local environment (contains generated secrets)
+.env
+
+# Runtime data and logs
+/data/
+/logs/
+/backups/
+
+# Build artefacts
+admin-api/bin/
+admin-api/smtp-admin
+admin-api/smtp-agent
+*.test
+*.out
+
+# Editors and OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

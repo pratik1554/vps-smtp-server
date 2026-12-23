@@ -1,0 +1,145 @@
+# vps-smtp-server
+
+A production-shaped outbound SMTP relay for a single VPS: authenticated
+submission, DKIM signing, per-domain warm-up quotas, bounce and DMARC intake,
+and a small REST API to manage it all. One command installs it on a fresh
+Ubuntu 24.04 server.
+
+It wraps battle-tested mail software instead of reimplementing SMTP: Postfix
+does the protocol, queuing and retries, Dovecot verifies credentials, Rspamd
+signs DKIM, Caddy provisions certificates, and UFW plus Fail2ban lock the host
+down. The Go code in `admin-api/` is the part that does not exist elsewhere: a
+Postfix policy service that enforces sender domains and warm-up quotas, a
+control agent inside the mail container, and an admin API over both.
+
+## Requirements
+
+Software is the easy part. The server also has to satisfy the receivers:
+
+| Requirement | Why | How to check |
+| --- | --- | --- |
+| Outbound port 25 open | Without it nothing can be delivered | `./install.sh --preflight` |
+| PTR record for the IP | Gmail, Yahoo and Microsoft all require forward and reverse DNS to agree | `dig -x <ip>` |
+| IP not on a blacklist | A listed IP is rejected or spam-foldered | preflight checks Spamhaus, SpamCop, Barracuda and PSBL |
+| Ubuntu 24.04, 2 vCPU, 2 GB RAM | Rspamd and Postfix are not heavy, but 1 GB is tight | preflight |
+
+Many providers block port 25 by default. If the preflight says it is blocked,
+open a support ticket before going further: no configuration can work around
+it.
+
+## Install
+
+```bash
+git clone <this repository> vps-smtp-server
+cd vps-smtp-server
+
+./install.sh --preflight                      # nothing is changed
+sudo ./install.sh --domain example.com --acme-email you@example.com
+```
+
+The installer checks the host, installs Docker, UFW and Fail2ban, writes `.env`,
+builds and starts the stack, registers the domain, creates the first SMTP
+account and prints the DNS records to publish. Running it again is safe: tokens
+and state are kept.
+
+Then:
+
+```bash
+./scripts/generate-dns.sh                     # records to paste into your DNS zone
+./scripts/healthcheck.sh                      # verifies DNS, TLS, ports, agent, queue
+```
+
+The PTR record is not in that list on purpose: it is set in the VPS provider's
+control panel, not in DNS.
+
+## What runs
+
+| Port | Service | Purpose |
+| --- | --- | --- |
+| 25 | Postfix | Inbound bounce notifications and DMARC reports for your own domains. Nothing else is accepted. |
+| 587 | Postfix | Submission with STARTTLS, SASL required |
+| 465 | Postfix | Submission with implicit TLS, SASL required |
+| 80, 443 | Caddy | ACME challenges and the admin API over HTTPS |
+| loopback only | admin API (8080), policy service (9090), mail agent (9081), Rspamd milter (11332) | Not reachable from outside |
+
+Three containers, all on the host network so that UFW and Fail2ban apply to
+mail traffic directly:
+
+- **mail** — Postfix, Dovecot (authentication only), Rspamd (DKIM signing
+  only), rsyslog and the mail agent.
+- **admin-api** — the REST API, the Postfix policy service and the state store.
+- **caddy** — the only ACME client; the mail agent copies its certificate into
+  Postfix and reloads it.
+
+## What the policy service enforces
+
+Every recipient passes through the policy service before Postfix accepts it:
+
+- unauthenticated mail may only reach `bounces@`, `dmarc@`, `postmaster@` and
+  `abuse@` at your own domains;
+- an authenticated account may only use sender domains it is allowed to use,
+  and only registered ones;
+- per-account and per-domain daily quotas, with a warm-up ramp that starts at
+  50 messages and grows by 1.5x per day until it reaches the configured limit;
+- a per-message recipient limit;
+- mail addressed to your own domains is refused, because this server hosts no
+  mailboxes.
+
+If the policy service cannot answer, mail is deferred and retried rather than
+accepted unchecked.
+
+## Repository layout
+
+```text
+install.sh, uninstall.sh   host bootstrap and teardown
+docker-compose.yml         the three services
+config/                    Postfix, Dovecot, Rspamd, Caddy, Fail2ban, rsyslog, logrotate
+mail/                      mail container image and entrypoint
+caddy/                     Caddy image and Caddyfile generator
+admin-api/                 Go module: REST API, policy service, mail agent
+scripts/                   preflight, DNS output, health check, backup, restore, smoke test
+docs/                      runbook, API reference, security notes, deliverability guide
+```
+
+## Operations
+
+```bash
+docker compose ps                      # container state
+docker compose logs -f mail            # mail container logs
+./scripts/healthcheck.sh               # everything a monitor would check
+./scripts/backup.sh                    # state, DKIM keys and .env
+./scripts/restore.sh /var/backups/...  # restore from an archive
+```
+
+`docs/runbook.md` covers the day-to-day tasks: adding domains and accounts,
+rotating passwords and DKIM keys, reading the queue, and interpreting bounces.
+
+## Testing
+
+```bash
+SMTP_TEST_MODE=true docker compose up -d --build
+ADMIN_TOKEN=$(sed -n 's/^ADMIN_TOKEN=//p' .env) \
+SINK_DIR=/var/log/vps-smtp/sink \
+python3 scripts/smoke-test.py
+```
+
+Test mode uses a self-signed certificate, skips ACME and routes all outbound
+mail to a sink, so nothing leaves the machine. The smoke test checks that
+unauthenticated relay is refused, that AUTH is hidden before STARTTLS, that a
+submitted message is DKIM signed with the right domain and selector, that the
+quota defers the third message, that bounces and DMARC reports are parsed, and
+that DKIM rotation works. CI runs the same test on every push.
+
+## Known limitations
+
+- The From: header is not checked against registered domains. The envelope
+  sender is, and DKIM signs the From: domain, but a client that sends
+  `From: someone@elsewhere.example` will produce unsigned mail. Use a From:
+  address in a registered domain.
+- DMARC reports that arrive as zip archives are stored but not parsed.
+- There is no inbound spam filtering and no mailbox hosting. This is a relay.
+- IPv6 is off by default; enable it only with a matching IPv6 PTR record.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

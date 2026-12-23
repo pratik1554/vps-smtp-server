@@ -1,0 +1,118 @@
+package api
+
+import (
+	"testing"
+	"time"
+
+	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
+)
+
+func TestPruneKeys(t *testing.T) {
+	now := time.Now()
+	keys := []model.DKIMKey{
+		{Selector: "oldest", CreatedAt: now.Add(-72 * time.Hour)},
+		{Selector: "older", CreatedAt: now.Add(-48 * time.Hour)},
+		{Selector: "recent", CreatedAt: now.Add(-24 * time.Hour)},
+		{Selector: "active", CreatedAt: now, Active: true},
+	}
+
+	got := pruneKeys(keys)
+	if len(got) != 3 {
+		t.Fatalf("got %d keys, want 3: %+v", len(got), got)
+	}
+
+	names := map[string]bool{}
+	for _, k := range got {
+		names[k.Selector] = true
+	}
+	if !names["active"] || !names["recent"] || !names["older"] {
+		t.Errorf("unexpected keys kept: %+v", got)
+	}
+	if names["oldest"] {
+		t.Error("the oldest retired key should have been dropped")
+	}
+}
+
+func TestNextSelectorAvoidsCollisions(t *testing.T) {
+	s := &Server{cfg: Config{SelectorPrefix: "s"}}
+	base := s.defaultSelector()
+
+	empty := model.Domain{Name: "example.com"}
+	if got := s.nextSelector(empty); got != base {
+		t.Errorf("nextSelector on an unused domain = %q, want %q", got, base)
+	}
+
+	used := model.Domain{Name: "example.com", Keys: []model.DKIMKey{{Selector: base}}}
+	if got := s.nextSelector(used); got == base {
+		t.Errorf("nextSelector returned the selector already in use: %q", got)
+	}
+}
+
+func TestIsDMARCRecipient(t *testing.T) {
+	cases := map[string]bool{
+		"dmarc@example.com":         true,
+		"DMARC@example.com":         true,
+		"dmarc+reports@example.com": true,
+		"bounces@example.com":       false,
+		"dmarc":                     false,
+		"":                          false,
+	}
+	for recipient, want := range cases {
+		if got := isDMARCRecipient(recipient); got != want {
+			t.Errorf("isDMARCRecipient(%q) = %v, want %v", recipient, got, want)
+		}
+	}
+}
+
+func TestNormalizeDomains(t *testing.T) {
+	got, err := normalizeDomains([]string{"Example.COM", "example.com.", "other.test", ""})
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if len(got) != 2 || got[0] != "example.com" || got[1] != "other.test" {
+		t.Errorf("got %v", got)
+	}
+
+	if _, err := normalizeDomains([]string{"not a domain"}); err == nil {
+		t.Error("expected an error for an invalid domain")
+	}
+}
+
+func TestValidateQuota(t *testing.T) {
+	if err := validateQuota(model.Quota{DailyLimit: 100, RampStart: 50, RampGrowth: 1.5}); err != nil {
+		t.Errorf("valid quota rejected: %v", err)
+	}
+	if err := validateQuota(model.Quota{DailyLimit: -1}); err == nil {
+		t.Error("a negative daily limit was accepted")
+	}
+	if err := validateQuota(model.Quota{RampGrowth: -1}); err == nil {
+		t.Error("a negative growth factor was accepted")
+	}
+}
+
+func TestEffectiveDailyLimitRamps(t *testing.T) {
+	created := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	d := model.Domain{
+		Name:      "example.com",
+		CreatedAt: created,
+		Quota:     model.Quota{DailyLimit: 500, RampStart: 50, RampGrowth: 2, RampCap: 500},
+	}
+
+	if got := d.EffectiveDailyLimit(created); got != 50 {
+		t.Errorf("day one limit = %d, want 50", got)
+	}
+	if got := d.EffectiveDailyLimit(created.Add(24 * time.Hour)); got != 100 {
+		t.Errorf("day two limit = %d, want 100", got)
+	}
+	if got := d.EffectiveDailyLimit(created.Add(72 * time.Hour)); got != 400 {
+		t.Errorf("day four limit = %d, want 400", got)
+	}
+	if got := d.EffectiveDailyLimit(created.Add(30 * 24 * time.Hour)); got != 500 {
+		t.Errorf("the ramp should stop at the cap, got %d", got)
+	}
+
+	unlimited := model.Domain{Name: "example.com", CreatedAt: created}
+	if got := unlimited.EffectiveDailyLimit(created); got != 0 {
+		t.Errorf("a domain without a quota should be unlimited, got %d", got)
+	}
+}

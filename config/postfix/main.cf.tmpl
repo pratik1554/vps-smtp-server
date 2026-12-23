@@ -1,0 +1,127 @@
+# =============================================================================
+# Postfix main.cf
+#
+# Rendered at container start by mail/entrypoint.sh from this template.
+# ${UPPER_CASE} placeholders are substituted from the environment; Postfix's own
+# $variables are deliberately left alone.
+# =============================================================================
+
+# --- identity ---------------------------------------------------------------
+myhostname = ${SMTP_HOSTNAME}
+mydomain = ${PRIMARY_DOMAIN}
+myorigin = $myhostname
+
+# Nothing is delivered to local mailboxes: this is a relay, not a mail host.
+mydestination = localhost
+mynetworks = 127.0.0.0/8 [::1]/128
+inet_interfaces = all
+inet_protocols = ${POSTFIX_INET_PROTOCOLS}
+compatibility_level = 3.6
+
+# --- hardening --------------------------------------------------------------
+smtpd_banner = $myhostname ESMTP
+disable_vrfy_command = yes
+smtpd_helo_required = yes
+smtpd_delay_reject = yes
+
+# Port 25 stays lenient: it has to accept delivery status notifications from
+# every MTA on the internet, including small and badly configured ones.
+smtpd_helo_restrictions = permit_mynetworks, reject_invalid_helo_hostname, permit
+smtpd_sender_restrictions = permit_mynetworks, reject_non_fqdn_sender, permit
+smtpd_recipient_restrictions = permit_mynetworks, reject_non_fqdn_recipient, permit
+
+# Slows credential stuffing and dictionary attacks before Fail2ban bans.
+smtpd_error_sleep_time = 5s
+smtpd_soft_error_limit = 10
+smtpd_hard_error_limit = 20
+smtpd_client_connection_count_limit = 20
+anvil_rate_time_unit = 60s
+
+message_size_limit = ${MESSAGE_SIZE_LIMIT}
+mailbox_size_limit = 0
+
+# --- relay control ----------------------------------------------------------
+# The policy service in the admin API decides, per recipient:
+#
+#   * unauthenticated mail (port 25): accept only our own intake addresses
+#     (bounces@, dmarc@, postmaster@, abuse@) for registered domains;
+#   * authenticated mail (587/465): sender-domain allow list, per-user and
+#     per-domain daily quotas, recipient limit.
+#
+# Anything else falls through to reject_unauth_destination. This server is not
+# an open relay.
+smtpd_relay_restrictions =
+    check_policy_service inet:127.0.0.1:9090
+    permit_sasl_authenticated
+    reject_unauth_destination
+
+# Fail closed: if the policy service is unreachable, mail is deferred and
+# retried rather than accepted without the checks.
+smtpd_policy_service_timeout = 10s
+smtpd_policy_service_default_action = 451 4.3.5 Policy service unavailable
+
+# --- destinations and transport --------------------------------------------
+# Registered domains (and the mail hostname) are authorised destinations, and
+# everything addressed to them is piped into the intake instead of being
+# delivered. The agent regenerates both maps whenever the domain list changes.
+relay_domains = regexp:/etc/postfix/relay_domains
+transport_maps = regexp:/etc/postfix/transport
+alias_maps =
+alias_database =
+local_recipient_maps =
+virtual_alias_maps =
+
+# --- TLS, server side -------------------------------------------------------
+# "may" on port 25 so that senders without STARTTLS can still deliver bounce
+# notifications. Submission services override this with "encrypt".
+smtpd_tls_security_level = may
+smtpd_tls_cert_file = /etc/postfix/tls/mail.crt
+smtpd_tls_key_file = /etc/postfix/tls/mail.key
+smtpd_tls_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
+smtpd_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
+smtpd_tls_mandatory_ciphers = medium
+smtpd_tls_loglevel = 1
+smtpd_tls_auth_only = yes
+
+# --- TLS, client side -------------------------------------------------------
+# Opportunistic TLS: Gmail, Yahoo and Microsoft all require it, and "may" still
+# uses it whenever the receiving server offers STARTTLS. "encrypt" would break
+# delivery to the few servers that do not.
+smtp_tls_security_level = may
+smtp_tls_note_starttls_offer = yes
+smtp_tls_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
+smtp_tls_mandatory_protocols = !SSLv2, !SSLv3, !TLSv1, !TLSv1.1
+smtp_tls_loglevel = 1
+
+# --- SASL (Dovecot) ---------------------------------------------------------
+# Authentication is off globally and enabled only on the submission services in
+# master.cf, so port 25 never advertises AUTH.
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = private/auth
+smtpd_sasl_auth_enable = no
+smtpd_sasl_security_options = noanonymous
+smtpd_sasl_local_domain =
+smtpd_sasl_authenticated_header = no
+
+# --- milters ----------------------------------------------------------------
+# Rspamd signs DKIM. The milter is attached to the submission services only
+# (see master.cf), so inbound bounce notifications are never signed and never
+# filtered. {auth_authen} is what tells Rspamd the message is authenticated.
+milter_protocol = 6
+milter_mail_macros = i {mail_addr} {client_addr} {client_ptr} {auth_authen}
+milter_default_action = tempfail
+smtpd_milters =
+non_smtpd_milters =
+
+# --- queue and retries ------------------------------------------------------
+maximal_queue_lifetime = 5d
+bounce_queue_lifetime = 1d
+minimal_backoff_time = 300s
+maximal_backoff_time = 4000s
+queue_run_delay = 300s
+
+# --- outbound pacing --------------------------------------------------------
+# Conservative defaults for a new IP: two parallel connections per destination
+# and a short delay between them. Raise these only after warm-up.
+smtp_destination_concurrency_limit = ${SMTP_DEST_CONCURRENCY}
+smtp_destination_rate_delay = ${SMTP_DEST_RATE_DELAY}

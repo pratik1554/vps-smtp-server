@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -x install.sh uninstall.sh scripts/*.sh mail/entrypoint.sh caddy/entrypoint.sh
+
+      - name: set up go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: go vet and unit tests
+        working-directory: admin-api
+        run: |
+          go mod tidy
+          go vet ./...
+          go test ./...
+
+      - name: compose configuration
+        run: |
+          cp .env.example .env
+          sed -i 's/^ADMIN_TOKEN=$/ADMIN_TOKEN=ci-admin-token/' .env
+          sed -i 's/^INTERNAL_TOKEN=$/INTERNAL_TOKEN=ci-internal-token/' .env
+          sed -i 's/^AGENT_TOKEN=$/AGENT_TOKEN=ci-agent-token/' .env
+          docker compose config --quiet
+
+  integration:
+    name: integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: prepare
+        run: |
+          cat > .env <<'EOF'
+          SMTP_HOSTNAME=mail.example.com
+          PRIMARY_DOMAIN=example.com
+          ADMIN_HOSTNAME=smtp-admin.example.com
+          PUBLIC_IP=203.0.113.10
+          ACME_EMAIL=postmaster@example.com
+          TZ=UTC
+          ADMIN_TOKEN=ci-admin-token
+          INTERNAL_TOKEN=ci-internal-token
+          AGENT_TOKEN=ci-agent-token
+          DATA_DIR=/tmp/vps-smtp-data
+          LOG_DIR=/tmp/vps-smtp-log
+          COMPOSE_PROFILES=
+          SMTP_TEST_MODE=true
+          EOF
+          mkdir -p /tmp/vps-smtp-data/admin /tmp/vps-smtp-log
+          sudo chown -R 10001:10001 /tmp/vps-smtp-data/admin
+
+      - name: build and start
+        run: docker compose up -d --build
+
+      - name: smoke test
+        env:
+          ADMIN_TOKEN: ci-admin-token
+          SINK_DIR: /tmp/vps-smtp-log/sink
+        run: python3 scripts/smoke-test.py
+
+      - name: logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: stop
+        if: always()
+        run: docker compose down -v

@@ -1,0 +1,355 @@
+// Package api implements the admin REST API, the inbound intake endpoint and
+// the reconciliation loop that keeps the mail container in step with the state
+// held here.
+//
+// The API is the source of truth for accounts, domains, quotas and DKIM key
+// metadata. The mail agent renders files from a specification pushed to it, so
+// nothing in the mail container has to be edited by hand.
+package api
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/agentclient"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/httpx"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/policy"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/store"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/validate"
+)
+
+// Config is the API's static configuration.
+type Config struct {
+	AdminToken     string
+	InternalToken  string
+	SMTPHostname   string
+	PrimaryDomain  string
+	PublicIP       string
+	SelectorPrefix string
+	MaxRecipients  int
+	DefaultQuota   model.Quota
+}
+
+// syncStatus is the outcome of the last reconciliation with the mail agent.
+type syncStatus struct {
+	At       time.Time         `json:"at"`
+	OK       bool              `json:"ok"`
+	Error    string            `json:"error,omitempty"`
+	Warnings []string          `json:"warnings,omitempty"`
+	Keys     map[string]string `json:"keys,omitempty"`
+}
+
+// Server serves the admin API.
+type Server struct {
+	cfg     Config
+	st      *store.Store
+	ag      *agentclient.Client
+	metrics *policy.Metrics
+	log     *slog.Logger
+
+	reconcileMu sync.Mutex
+	syncMu      sync.Mutex
+	sync        syncStatus
+}
+
+// New builds the API server.
+func New(cfg Config, st *store.Store, ag *agentclient.Client, metrics *policy.Metrics, log *slog.Logger) *Server {
+	return &Server{cfg: cfg, st: st, ag: ag, metrics: metrics, log: log}
+}
+
+// Handler returns the HTTP handler. Everything except the liveness probe
+// requires the admin bearer token; the intake endpoint uses its own shared
+// secret, because the mail agent is not an administrator.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /livez", s.handleLive)
+	mux.HandleFunc("GET /healthz", s.auth(s.handleHealth))
+	mux.HandleFunc("GET /metrics", s.auth(s.handleMetrics))
+
+	mux.HandleFunc("GET /v1/users", s.auth(s.handleListUsers))
+	mux.HandleFunc("POST /v1/users", s.auth(s.handleCreateUser))
+	mux.HandleFunc("PUT /v1/users/{username}", s.auth(s.handleUpdateUser))
+	mux.HandleFunc("DELETE /v1/users/{username}", s.auth(s.handleDeleteUser))
+	mux.HandleFunc("POST /v1/users/{username}/password", s.auth(s.handleRotatePassword))
+
+	mux.HandleFunc("GET /v1/domains", s.auth(s.handleListDomains))
+	mux.HandleFunc("POST /v1/domains", s.auth(s.handleCreateDomain))
+	mux.HandleFunc("GET /v1/domains/{domain}", s.auth(s.handleGetDomain))
+	mux.HandleFunc("DELETE /v1/domains/{domain}", s.auth(s.handleDeleteDomain))
+	mux.HandleFunc("PUT /v1/domains/{domain}/quota", s.auth(s.handleSetQuota))
+	mux.HandleFunc("GET /v1/domains/{domain}/dns", s.auth(s.handleDomainDNS))
+	mux.HandleFunc("GET /v1/domains/{domain}/verify", s.auth(s.handleDomainVerify))
+	mux.HandleFunc("POST /v1/domains/{domain}/dkim/prepare", s.auth(s.handleDKIMPrepare))
+	mux.HandleFunc("POST /v1/domains/{domain}/dkim/activate", s.auth(s.handleDKIMActivate))
+
+	mux.HandleFunc("GET /v1/queue", s.auth(s.handleQueue))
+	mux.HandleFunc("DELETE /v1/queue/{id}", s.auth(s.handleQueueDelete))
+	mux.HandleFunc("POST /v1/queue/flush", s.auth(s.handleQueueFlush))
+	mux.HandleFunc("GET /v1/logs", s.auth(s.handleLogs))
+
+	mux.HandleFunc("GET /v1/bounces", s.auth(s.handleBounces))
+	mux.HandleFunc("GET /v1/suppressions", s.auth(s.handleSuppressions))
+	mux.HandleFunc("DELETE /v1/suppressions/{email}", s.auth(s.handleDeleteSuppression))
+	mux.HandleFunc("GET /v1/dmarc/reports", s.auth(s.handleDMARCReports))
+	mux.HandleFunc("GET /v1/inbound", s.auth(s.handleInboundList))
+
+	mux.HandleFunc("POST /v1/sync", s.auth(s.handleSync))
+	mux.HandleFunc("POST /internal/v1/inbound", s.handleInbound)
+
+	return mux
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !httpx.TokenMatches(httpx.Bearer(r), s.cfg.AdminToken) {
+			httpx.WriteError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// --- reconciliation ---------------------------------------------------------
+
+// desiredState is the specification the mail agent renders its files from.
+func (s *Server) desiredState() agentapi.State {
+	st := agentapi.State{Users: []agentapi.User{}, Domains: []agentapi.DomainState{}}
+	for _, u := range s.st.Users() {
+		if !u.Enabled {
+			continue
+		}
+		st.Users = append(st.Users, agentapi.User{Username: u.Username, Hash: u.Hash})
+	}
+	for _, d := range s.st.Domains() {
+		ds := agentapi.DomainState{Domain: d.Name}
+		if k := d.ActiveKey(); k != nil {
+			ds.ActiveSelector = k.Selector
+		}
+		if k := d.PendingKey(); k != nil {
+			ds.PendingSelector = k.Selector
+		}
+		st.Domains = append(st.Domains, ds)
+	}
+	return st
+}
+
+// Reconcile pushes the desired state to the mail agent and records what the
+// agent reports back. It is safe to call concurrently and is idempotent, so it
+// runs after every change and periodically as a repair loop.
+func (s *Server) Reconcile(ctx context.Context) error {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
+	res, err := s.ag.Apply(ctx, s.desiredState())
+	status := syncStatus{At: time.Now().UTC()}
+	if err != nil {
+		status.Error = err.Error()
+		s.setSync(status)
+		return err
+	}
+
+	status.OK = true
+	status.Warnings = res.Warnings
+	status.Keys = map[string]string{}
+
+	reported := map[string]agentapi.KeyInfo{}
+	for _, k := range res.Keys {
+		reported[k.Domain+"/"+k.Selector] = k
+	}
+	for _, d := range s.st.Domains() {
+		// Only the keys the agent is supposed to use are compared; retired
+		// keys stay in the record for reference but are not expected on disk
+		// in the agent's report.
+		for _, k := range []*model.DKIMKey{d.ActiveKey(), d.PendingKey()} {
+			if k == nil {
+				continue
+			}
+			id := d.Name + "/" + k.Selector
+			info, ok := reported[id]
+			switch {
+			case !ok:
+				status.Keys[id] = "missing"
+			case info.DNSTxt != k.DNSTxt:
+				status.Keys[id] = "mismatch"
+			default:
+				status.Keys[id] = "ok"
+			}
+		}
+	}
+
+	s.setSync(status)
+	return nil
+}
+
+func (s *Server) setSync(status syncStatus) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.sync = status
+}
+
+func (s *Server) snapshotSync() syncStatus {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	return s.sync
+}
+
+// --- health and metrics -----------------------------------------------------
+
+func (s *Server) handleLive(w http.ResponseWriter, _ *http.Request) {
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	agentHealth, agentErr := s.ag.Health(r.Context())
+	sync := s.snapshotSync()
+
+	status := "ok"
+	if agentErr != nil || agentHealth.Status != "ok" || !sync.OK {
+		status = "degraded"
+	}
+	for _, state := range sync.Keys {
+		if state != "ok" {
+			status = "degraded"
+		}
+	}
+
+	body := map[string]any{
+		"status": status,
+		"agent":  agentHealth,
+		"sync":   sync,
+	}
+	if agentErr != nil {
+		body["agent_error"] = agentErr.Error()
+	}
+	httpx.WriteJSON(w, http.StatusOK, body)
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	requests, decisions := s.metrics.Snapshot()
+	stats := s.st.Stats()
+
+	var b strings.Builder
+	b.WriteString("# HELP vpssmtp_policy_requests_total Policy requests received from Postfix.\n")
+	b.WriteString("# TYPE vpssmtp_policy_requests_total counter\n")
+	fmt.Fprintf(&b, "vpssmtp_policy_requests_total %d\n", requests)
+
+	b.WriteString("# HELP vpssmtp_policy_decisions_total Policy decisions by kind.\n")
+	b.WriteString("# TYPE vpssmtp_policy_decisions_total counter\n")
+	for name, n := range decisions {
+		fmt.Fprintf(&b, "vpssmtp_policy_decisions_total{kind=%q} %d\n", name, n)
+	}
+
+	b.WriteString("# HELP vpssmtp_records Records held by the admin API.\n")
+	b.WriteString("# TYPE vpssmtp_records gauge\n")
+	for kind, n := range map[string]int{
+		"users":         stats.Users,
+		"domains":       stats.Domains,
+		"suppressions":  stats.Suppressions,
+		"bounces":       stats.Bounces,
+		"dmarc_reports": stats.DMARCReports,
+		"inbound":       stats.Inbound,
+	} {
+		fmt.Fprintf(&b, "vpssmtp_records{kind=%q} %d\n", kind, n)
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
+	if err := s.Reconcile(r.Context()); err != nil {
+		httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
+			"error": err.Error(),
+			"sync":  s.snapshotSync(),
+		})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, s.snapshotSync())
+}
+
+// --- helpers ----------------------------------------------------------------
+
+func limitParam(r *http.Request, def, max int) int {
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= max {
+			return n
+		}
+	}
+	return def
+}
+
+// normalizeDomains lowercases and validates a list of sender domains.
+func normalizeDomains(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, d := range in {
+		name := model.NormalizeDomain(d)
+		if name == "" {
+			continue
+		}
+		if err := validate.Domain(name); err != nil {
+			return nil, err
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out, nil
+}
+
+func validateQuota(q model.Quota) error {
+	if q.DailyLimit < 0 {
+		return fmt.Errorf("daily_limit must not be negative")
+	}
+	if q.RampStart < 0 {
+		return fmt.Errorf("ramp_start must not be negative")
+	}
+	if q.RampGrowth < 0 {
+		return fmt.Errorf("ramp_growth must not be negative")
+	}
+	if q.RampCap < 0 {
+		return fmt.Errorf("ramp_cap must not be negative")
+	}
+	return nil
+}
+
+// defaultSelector returns the selector for a key created now, for example
+// s202612.
+func (s *Server) defaultSelector() string {
+	prefix := s.cfg.SelectorPrefix
+	if prefix == "" {
+		prefix = "s"
+	}
+	return prefix + time.Now().UTC().Format("200601")
+}
+
+// nextSelector returns a selector that the domain does not use yet, so that a
+// rotation always produces a genuinely new key.
+func (s *Server) nextSelector(d model.Domain) string {
+	base := s.defaultSelector()
+	used := map[string]bool{}
+	for _, k := range d.Keys {
+		used[k.Selector] = true
+	}
+	if !used[base] {
+		return base
+	}
+	for i := 2; i < 50; i++ {
+		candidate := fmt.Sprintf("%s-%d", base, i)
+		if !used[candidate] {
+			return candidate
+		}
+	}
+	return base + "-" + time.Now().UTC().Format("150405")
+}

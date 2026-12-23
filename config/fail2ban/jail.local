@@ -1,0 +1,34 @@
+# Installed to /etc/fail2ban/jail.local by install.sh.
+#
+# With host networking the mail ports are not behind Docker's port publishing,
+# so Fail2ban's iptables rules in the INPUT chain apply to SMTP traffic
+# directly.
+
+[DEFAULT]
+bantime  = 1h
+findtime = 10m
+maxretry = 5
+backend  = polling
+banaction = iptables-multiport
+ignoreip = 127.0.0.1/8 ::1
+
+# Failed SMTP authentication on the submission ports.
+[vps-smtp-sasl]
+enabled  = true
+filter   = vps-smtp-sasl
+logpath  = /var/log/vps-smtp/mail.log
+port     = 465,587
+maxretry = 5
+findtime = 10m
+bantime  = 1h
+
+# Hosts that keep trying to relay through us. The threshold is high so that a
+# misconfigured client is not banned for a handful of mistakes.
+[vps-smtp-relay]
+enabled  = true
+filter   = vps-smtp-relay
+logpath  = /var/log/vps-smtp/mail.log
+port     = 25,465,587
+maxretry = 20
+findtime = 10m
+bantime  = 1h

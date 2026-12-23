@@ -1,0 +1,175 @@
+// Command smtp-admin runs the admin REST API and the Postfix policy service.
+//
+// It listens on loopback only; Caddy terminates TLS in front of the API, and
+// Postfix reaches the policy service over loopback.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/your-org/vps-smtp-server/admin-api/internal/agentclient"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/api"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/config"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/policy"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/store"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck())
+	}
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "smtp-admin: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.LoadAdmin()
+	if err != nil {
+		return err
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		return fmt.Errorf("open state: %w", err)
+	}
+
+	ag := agentclient.New(cfg.AgentURL, cfg.AgentToken)
+	pol := policy.New(st, logger, policy.Options{
+		MaxRecipients: cfg.MaxRecipients,
+		Hostname:      cfg.SMTPHostname,
+	})
+	srv := api.New(api.Config{
+		AdminToken:     cfg.AdminToken,
+		InternalToken:  cfg.InternalToken,
+		SMTPHostname:   cfg.SMTPHostname,
+		PrimaryDomain:  cfg.PrimaryDomain,
+		PublicIP:       cfg.PublicIP,
+		SelectorPrefix: cfg.SelectorPrefix,
+		MaxRecipients:  cfg.MaxRecipients,
+		DefaultQuota:   cfg.DefaultQuota,
+	}, st, ag, pol.Metrics(), logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	apiListener, err := net.Listen("tcp", cfg.APIListen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.APIListen, err)
+	}
+	policyListener, err := net.Listen("tcp", cfg.PolicyListen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.PolicyListen, err)
+	}
+
+	httpServer := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- pol.Serve(policyListener) }()
+	go func() {
+		if err := httpServer.Serve(apiListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	go reconcileLoop(ctx, srv, logger)
+
+	logger.Info("smtp-admin started",
+		"api", cfg.APIListen, "policy", cfg.PolicyListen, "state", cfg.StateDir)
+
+	select {
+	case <-ctx.Done():
+		logger.Info("shutting down")
+	case err := <-errCh:
+		if err != nil {
+			return err
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+	_ = policyListener.Close()
+
+	if err := st.Flush(); err != nil {
+		logger.Error("cannot flush send counters", "err", err)
+	}
+	return nil
+}
+
+// reconcileLoop keeps the mail container in step with the stored state. It also
+// repairs anything that was missed while the agent was restarting.
+func reconcileLoop(ctx context.Context, srv *api.Server, logger *slog.Logger) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		if err := srv.Reconcile(ctx); err != nil {
+			logger.Warn("cannot push state to the mail agent", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func healthcheck() int {
+	cfg, err := config.LoadAdmin()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, "http://"+cfg.APIListen+"/healthz", nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthz returned %d\n", resp.StatusCode)
+		return 1
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if body.Status != "ok" {
+		fmt.Fprintf(os.Stderr, "admin api is %s\n", body.Status)
+		return 1
+	}
+	return 0
+}

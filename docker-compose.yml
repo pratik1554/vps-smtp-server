@@ -1,0 +1,122 @@
+name: vps-smtp-server
+
+# All services use host networking on purpose:
+#
+#   * Docker's bridge port publishing bypasses UFW, so a published port is
+#     reachable even when the firewall says otherwise. With host networking
+#     UFW and Fail2ban apply to mail traffic directly.
+#   * Postfix sees the real client address in its logs, which is what
+#     Fail2ban needs to ban the right host.
+#   * Services talk to each other over 127.0.0.1 without NAT.
+#
+# The trade-off is no network isolation between the containers. That is
+# acceptable on a VPS whose only job is sending mail.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mail:
+    build:
+      context: .
+      dockerfile: mail/Dockerfile
+    image: vps-smtp-server/mail:1.0.0
+    container_name: vps-smtp-mail
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 45s
+    logging: *default-logging
+    environment:
+      SMTP_HOSTNAME: ${SMTP_HOSTNAME:?set SMTP_HOSTNAME in .env}
+      PRIMARY_DOMAIN: ${PRIMARY_DOMAIN:?set PRIMARY_DOMAIN in .env}
+      ENABLE_IPV6: ${ENABLE_IPV6:-false}
+      SMTP_TEST_MODE: ${SMTP_TEST_MODE:-false}
+      SMTP_MAX_RECIPIENTS: ${SMTP_MAX_RECIPIENTS:-50}
+      SMTP_DEST_CONCURRENCY: ${SMTP_DEST_CONCURRENCY:-2}
+      SMTP_DEST_RATE_DELAY: ${SMTP_DEST_RATE_DELAY:-2s}
+      MESSAGE_SIZE_LIMIT: ${MESSAGE_SIZE_LIMIT:-26214400}
+      ADMIN_API_URL: http://127.0.0.1:8080
+      AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN in .env}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      RSPAMD_USER: _rspamd
+      SINK_DIR: /var/log/mail/sink
+      CERT_SYNC_INTERVAL: 30s
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./config:/opt/config:ro
+      - ./config/rsyslog/50-vps-smtp.conf:/etc/rsyslog.d/50-vps-smtp.conf:ro
+      - ${DATA_DIR:-/var/lib/vps-smtp}/mail:/var/lib/vps-smtp/mail
+      - ${DATA_DIR:-/var/lib/vps-smtp}/dkim:/var/lib/rspamd/dkim
+      - ${DATA_DIR:-/var/lib/vps-smtp}/queue:/var/spool/postfix
+      - ${DATA_DIR:-/var/lib/vps-smtp}/caddy:/caddy-data:ro
+      - ${LOG_DIR:-/var/log/vps-smtp}:/var/log/mail
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/smtp-agent", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  admin-api:
+    build:
+      context: .
+      dockerfile: admin-api/Dockerfile
+    image: vps-smtp-server/admin-api:1.0.0
+    container_name: vps-smtp-admin
+    restart: unless-stopped
+    network_mode: host
+    logging: *default-logging
+    environment:
+      API_LISTEN: 127.0.0.1:8080
+      POLICY_LISTEN: 127.0.0.1:9090
+      STATE_DIR: /var/lib/vps-smtp/admin
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      AGENT_URL: http://127.0.0.1:9081
+      AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN in .env}
+      SMTP_HOSTNAME: ${SMTP_HOSTNAME:?set SMTP_HOSTNAME in .env}
+      PRIMARY_DOMAIN: ${PRIMARY_DOMAIN:?set PRIMARY_DOMAIN in .env}
+      PUBLIC_IP: ${PUBLIC_IP:-}
+      DKIM_SELECTOR_PREFIX: ${DKIM_SELECTOR_PREFIX:-s}
+      SMTP_MAX_RECIPIENTS: ${SMTP_MAX_RECIPIENTS:-50}
+      DEFAULT_DAILY_LIMIT: ${DEFAULT_DAILY_LIMIT:-500}
+      DEFAULT_RAMP_START: ${DEFAULT_RAMP_START:-50}
+      DEFAULT_RAMP_GROWTH: ${DEFAULT_RAMP_GROWTH:-1.5}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${DATA_DIR:-/var/lib/vps-smtp}/admin:/var/lib/vps-smtp/admin
+    depends_on:
+      - mail
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/smtp-admin", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  caddy:
+    profiles: ["tls"]
+    build:
+      context: .
+      dockerfile: caddy/Dockerfile
+    image: vps-smtp-server/caddy:1.0.0
+    container_name: vps-smtp-caddy
+    restart: unless-stopped
+    network_mode: host
+    logging: *default-logging
+    environment:
+      SMTP_HOSTNAME: ${SMTP_HOSTNAME:?set SMTP_HOSTNAME in .env}
+      ADMIN_HOSTNAME: ${ADMIN_HOSTNAME:?set ADMIN_HOSTNAME in .env}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${DATA_DIR:-/var/lib/vps-smtp}/caddy:/data
+      - ${DATA_DIR:-/var/lib/vps-smtp}/caddy-config:/config

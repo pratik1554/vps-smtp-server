@@ -1,0 +1,189 @@
+// Package config loads the runtime configuration of both binaries from the
+// environment. The stack is configured entirely through environment variables
+// so that Docker Compose, the installer and the tests all use one mechanism.
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/your-org/vps-smtp-server/admin-api/internal/agent"
+	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
+)
+
+func envString(name, def string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envRequired(name string) (string, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return "", fmt.Errorf("%s is required", name)
+	}
+	return v, nil
+}
+
+func envInt(name string, def int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+	}
+	return n, nil
+}
+
+func envFloat(name string, def float64) (float64, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a number: %w", name, err)
+	}
+	return f, nil
+}
+
+func envBool(name string, def bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "":
+		return def, nil
+	case "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false", name)
+	}
+}
+
+func envDuration(name string, def time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a duration such as 30s: %w", name, err)
+	}
+	return d, nil
+}
+
+// Admin is the configuration of the admin API and policy service.
+type Admin struct {
+	APIListen      string
+	PolicyListen   string
+	StateDir       string
+	AdminToken     string
+	InternalToken  string
+	AgentURL       string
+	AgentToken     string
+	SMTPHostname   string
+	PrimaryDomain  string
+	PublicIP       string
+	SelectorPrefix string
+	MaxRecipients  int
+	DefaultQuota   model.Quota
+}
+
+// LoadAdmin reads the admin API configuration.
+func LoadAdmin() (Admin, error) {
+	var c Admin
+	var err error
+
+	if c.AdminToken, err = envRequired("ADMIN_TOKEN"); err != nil {
+		return c, err
+	}
+	if c.InternalToken, err = envRequired("INTERNAL_TOKEN"); err != nil {
+		return c, err
+	}
+	if c.AgentToken, err = envRequired("AGENT_TOKEN"); err != nil {
+		return c, err
+	}
+	if c.SMTPHostname, err = envRequired("SMTP_HOSTNAME"); err != nil {
+		return c, err
+	}
+	if c.PrimaryDomain, err = envRequired("PRIMARY_DOMAIN"); err != nil {
+		return c, err
+	}
+
+	c.APIListen = envString("API_LISTEN", "127.0.0.1:8080")
+	c.PolicyListen = envString("POLICY_LISTEN", "127.0.0.1:9090")
+	c.StateDir = envString("STATE_DIR", "/var/lib/vps-smtp/admin")
+	c.AgentURL = envString("AGENT_URL", "http://127.0.0.1:9081")
+	c.PublicIP = envString("PUBLIC_IP", "")
+	c.SelectorPrefix = envString("DKIM_SELECTOR_PREFIX", "s")
+
+	if c.MaxRecipients, err = envInt("SMTP_MAX_RECIPIENTS", 50); err != nil {
+		return c, err
+	}
+
+	limit, err := envInt("DEFAULT_DAILY_LIMIT", 500)
+	if err != nil {
+		return c, err
+	}
+	rampStart, err := envInt("DEFAULT_RAMP_START", 50)
+	if err != nil {
+		return c, err
+	}
+	rampGrowth, err := envFloat("DEFAULT_RAMP_GROWTH", 1.5)
+	if err != nil {
+		return c, err
+	}
+	c.DefaultQuota = model.Quota{
+		DailyLimit: limit,
+		RampStart:  rampStart,
+		RampGrowth: rampGrowth,
+		RampCap:    limit,
+	}
+	return c, nil
+}
+
+// LoadAgent reads the mail agent configuration.
+func LoadAgent() (agent.Config, error) {
+	var c agent.Config
+	var err error
+
+	if c.Token, err = envRequired("AGENT_TOKEN"); err != nil {
+		return c, err
+	}
+	if c.InternalToken, err = envRequired("INTERNAL_TOKEN"); err != nil {
+		return c, err
+	}
+	if c.TLSHost, err = envRequired("SMTP_HOSTNAME"); err != nil {
+		return c, err
+	}
+
+	c.Listen = envString("AGENT_LISTEN", "127.0.0.1:9081")
+	c.StateDir = envString("AGENT_STATE_DIR", "/var/lib/vps-smtp/mail")
+	c.PostfixDir = envString("POSTFIX_DIR", "/etc/postfix")
+	c.PostfixQueue = envString("POSTFIX_QUEUE", "/var/spool/postfix")
+	c.DovecotUsers = envString("DOVECOT_USERS", "/etc/dovecot/users")
+	c.RspamdConfDir = envString("RSPAMD_CONF_DIR", "/etc/rspamd")
+	c.RspamdAddr = envString("RSPAMD_ADDR", "127.0.0.1:11332")
+	c.DKIMDir = envString("DKIM_DIR", "/var/lib/rspamd/dkim")
+	c.MailLog = envString("MAIL_LOG", "/var/log/mail/mail.log")
+	c.CaddyDataDir = envString("CADDY_DATA_DIR", "/caddy-data")
+	c.TLSDir = envString("TLS_DIR", "/etc/postfix/tls")
+	c.RspamdUser = envString("RSPAMD_USER", "_rspamd")
+	c.RspamdGroup = envString("RSPAMD_GROUP", "_rspamd")
+	c.AdminAPIURL = envString("ADMIN_API_URL", "http://127.0.0.1:8080")
+	c.SinkDir = envString("SINK_DIR", "/var/log/mail/sink")
+
+	if c.CertInterval, err = envDuration("CERT_SYNC_INTERVAL", 30*time.Second); err != nil {
+		return c, err
+	}
+	if c.TestMode, err = envBool("SMTP_TEST_MODE", false); err != nil {
+		return c, err
+	}
+	return c, nil
+}

@@ -1,0 +1,78 @@
+# Security notes
+
+## What this server is for
+
+It accepts authenticated submissions from your applications and delivers them
+to the internet, and it accepts a narrow class of inbound mail (bounce
+notifications, DMARC reports, mail to postmaster@ and abuse@) for the domains
+you register. It hosts no mailboxes and is not an open relay.
+
+## Decisions worth knowing about
+
+**Host networking.** Docker's bridge port publishing bypasses UFW, so a
+published port stays reachable even when the firewall says otherwise. With
+`network_mode: host` the mail ports are bound by the container process itself
+and UFW and Fail2ban apply to them directly. The cost is that the containers
+share the host network namespace.
+
+**Rspamd instead of OpenDKIM.** OpenDKIM has three unpatched vulnerabilities
+with public exploits (CVE-2026-100888, CVE-2026-100889, CVE-2026-101277) and
+its vendor has not responded. Rspamd is actively maintained and signs in the
+same milter role. It is configured to sign and do nothing else: the milter is
+attached to the submission ports only, a settings block limits authenticated
+mail to the DKIM signing symbol, and its action thresholds are pushed out of
+reach so it can never reject or mark a message.
+
+**Fail closed on policy errors.** If the policy service does not answer, Postfix
+defers the message (`smtpd_policy_service_default_action = 451`). Mail is
+retried rather than accepted without the sender-domain and quota checks.
+
+**No AUTH on port 25.** Authentication is disabled globally and enabled only on
+587 and 465, and `smtpd_tls_auth_only` keeps credentials off unencrypted
+connections.
+
+**Credentials.** Passwords are bcrypt hashes (cost 12) written by the agent
+into a Dovecot password file with mode 0600. The admin API never stores or
+returns a password after the create or rotate call.
+
+**Tokens.** Three separate secrets: the admin token for the API, an agent token
+for the control channel, and an internal token for the intake. The agent, the
+policy service and the API listen on loopback only.
+
+**No Docker socket.** The admin API never talks to the Docker daemon. The
+agent runs inside the mail container and performs the Postfix operations
+itself, so nothing outside that container can run commands as the MTA.
+
+**Least privilege.** The admin API runs as an unprivileged user with all
+capabilities dropped and `no-new-privileges`. The mail container runs as root
+because Postfix and Dovecot require it.
+
+**Chroot disabled.** Postfix services run unchrooted inside the container. The
+container is the isolation boundary, and this keeps certificate, map and SASL
+socket paths identical for every daemon.
+
+**Brute force.** Failed authentication is slowed by Postfix's error sleep and
+Dovecot's failure delay, and banned by Fail2ban. The relay-abuse jail only
+matches "Relay access denied", so a legitimate sender whose bounce notification
+we reject is never banned.
+
+## Known gaps
+
+- **The From: header is not validated.** The envelope sender is checked against
+  the account's domains and against the registered domain list, and DKIM signs
+  the From: domain, but a client that sends a From: address in an unregistered
+  domain will produce unsigned mail. Enforcing this would need a milter that
+  inspects headers; Rspamd can do it with a `sign_condition` function if you
+  need it.
+- **The API has no rate limiting.** It is protected by a bearer token and can
+  be restricted to a source network with `install.sh --allow-cidr`.
+- **No inbound filtering.** Mail that reaches the intake addresses is stored,
+  not scanned.
+- **Zip DMARC reports** are stored but not parsed.
+- **Fail2ban's default ban action** uses iptables. On a host that has moved
+  entirely to nftables, adjust `banaction` in `jail.local`.
+
+## Reporting a problem
+
+If you find a vulnerability in this project, please report it privately to the
+maintainer rather than through a public issue.

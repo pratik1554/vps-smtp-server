@@ -1,0 +1,20 @@
+# This project is deployed to Linux. Every text file is stored and checked out
+# with LF line endings, so shell scripts, Dockerfiles and configuration never
+# pick up CRLF from a Windows checkout.
+
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.go    text eol=lf
+*.mod   text eol=lf
+*.sum   text eol=lf
+*.yml   text eol=lf
+*.md    text eol=lf
+*.conf  text eol=lf
+*.cf    text eol=lf
+*.tmpl  text eol=lf
+*.inc   text eol=lf
+*.json  text eol=lf
+Dockerfile text eol=lf
+Caddyfile  text eol=lf

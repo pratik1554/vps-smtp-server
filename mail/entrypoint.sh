@@ -1,0 +1,134 @@
+# =============================================================================
+# Mail container entrypoint.
+#
+# Renders the configuration from /opt/config, then supervises rsyslog, Postfix,
+# Dovecot, Rspamd and the mail agent. If any of them exits, the whole container
+# stops so that Docker's restart policy can bring it back cleanly.
+# =============================================================================
+set -euo pipefail
+
+log() { printf '%s mail-entrypoint: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+die() { log "FATAL: $*"; exit 1; }
+
+: "${SMTP_HOSTNAME:?SMTP_HOSTNAME is required}"
+: "${AGENT_TOKEN:?AGENT_TOKEN is required}"
+: "${INTERNAL_TOKEN:?INTERNAL_TOKEN is required}"
+
+CONFIG_DIR=${CONFIG_DIR:-/opt/config}
+POSTFIX_DIR=/etc/postfix
+DOVECOT_DIR=/etc/dovecot
+RSPAMD_DIR=/etc/rspamd
+DKIM_DIR=/var/lib/rspamd/dkim
+AGENT_STATE_DIR=/var/lib/vps-smtp/mail
+LOG_DIR=/var/log/mail
+TLS_DIR=$POSTFIX_DIR/tls
+TEST_MODE=${SMTP_TEST_MODE:-false}
+SINK_DIR=${SINK_DIR:-/var/log/mail/sink}
+
+case "${ENABLE_IPV6:-false}" in
+true) POSTFIX_INET_PROTOCOLS=all ;;
+false) POSTFIX_INET_PROTOCOLS=ipv4 ;;
+*) die "ENABLE_IPV6 must be true or false" ;;
+esac
+export POSTFIX_INET_PROTOCOLS
+
+mkdir -p "$LOG_DIR" "$TLS_DIR" "$AGENT_STATE_DIR" "$DKIM_DIR" "$SINK_DIR"
+
+# --- render configuration ----------------------------------------------------
+# The variable list is explicit so that Postfix's own $variables survive:
+# envsubst only touches the names listed here.
+VARS='${SMTP_HOSTNAME} ${PRIMARY_DOMAIN} ${POSTFIX_INET_PROTOCOLS} ${MESSAGE_SIZE_LIMIT} ${SMTP_DEST_CONCURRENCY} ${SMTP_DEST_RATE_DELAY}'
+envsubst "$VARS" <"$CONFIG_DIR/postfix/main.cf.tmpl" >"$POSTFIX_DIR/main.cf"
+install -m 0644 "$CONFIG_DIR/postfix/master.cf" "$POSTFIX_DIR/master.cf"
+install -m 0644 "$CONFIG_DIR/dovecot/dovecot.conf" "$DOVECOT_DIR/dovecot.conf"
+
+if [ "$TEST_MODE" = "true" ]; then
+	log "test mode: all outbound mail is routed to the sink transport"
+	printf '\n# --- SMTP_TEST_MODE ---\ndefault_transport = testsink:\n' >>"$POSTFIX_DIR/main.cf"
+	# The sink transport runs as nobody, so it needs to be able to write here.
+	chmod 0777 "$SINK_DIR"
+fi
+
+# State files the agent owns. They must exist before the daemons start: a
+# missing regexp map is fatal for Postfix, and a missing map makes Rspamd
+# complain on every message.
+touch "$POSTFIX_DIR/relay_domains" "$POSTFIX_DIR/transport" "$DOVECOT_DIR/users" \
+	"$RSPAMD_DIR/dkim_selectors.map" "$RSPAMD_DIR/dkim_paths.map"
+chmod 0600 "$DOVECOT_DIR/users"
+
+# --- TLS ---------------------------------------------------------------------
+# Caddy provisions the real certificate; until it appears, a self-signed
+# certificate keeps Postfix from starting with TLS disabled.
+if [ ! -s "$TLS_DIR/mail.crt" ] || [ ! -s "$TLS_DIR/mail.key" ]; then
+	log "no certificate for $SMTP_HOSTNAME yet; generating a temporary self-signed one"
+	/usr/local/bin/smtp-agent selfsign --host "$SMTP_HOSTNAME" --dir "$TLS_DIR"
+fi
+chmod 0644 "$TLS_DIR/mail.crt"
+chmod 0600 "$TLS_DIR/mail.key"
+
+# --- validate ----------------------------------------------------------------
+if ! postconf -n >/dev/null 2>&1; then
+	postconf -n || true
+	die "invalid Postfix configuration"
+fi
+if ! doveconf -n >/dev/null 2>&1; then
+	doveconf -n || true
+	die "invalid Dovecot configuration"
+fi
+if ! rspamadm configtest >/dev/null 2>&1; then
+	log "WARNING: rspamadm configtest reported problems; DKIM signing may not work"
+	rspamadm configtest || true
+fi
+
+# The queue lives on a volume, so permissions and missing directories are fixed
+# up on every start.
+postfix set-permissions >/dev/null 2>&1 || log "postfix set-permissions reported problems"
+postfix check || log "postfix check reported problems"
+
+# --- supervise ---------------------------------------------------------------
+pids=()
+
+start() {
+	local name=$1
+	shift
+	log "starting $name"
+	"$@" &
+	pids+=("$!")
+}
+
+start rsyslog rsyslogd -n
+start postfix postfix start-fg
+
+# Dovecot's auth socket lives inside the Postfix queue directory, which the
+# master daemon creates when it starts.
+for _ in $(seq 1 60); do
+	[ -d /var/spool/postfix/private ] && break
+	sleep 0.5
+done
+[ -d /var/spool/postfix/private ] || die "Postfix did not create its private directory"
+
+start dovecot dovecot -F
+start rspamd rspamd -f
+start agent /usr/local/bin/smtp-agent serve
+
+shutdown() {
+	log "stopping services"
+	local i
+	for i in "${!pids[@]}"; do
+		kill -TERM "${pids[$i]}" 2>/dev/null || true
+	done
+	for i in "${!pids[@]}"; do
+		wait "${pids[$i]}" 2>/dev/null || true
+	done
+}
+
+trap 'shutdown; exit 0' TERM INT
+
+set +e
+wait -n
+rc=$?
+set -e
+
+log "a supervised service exited with status $rc; stopping the container"
+shutdown
+exit 1

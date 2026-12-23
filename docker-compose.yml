@@ -117,6 +117,5 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:-}
       TZ: ${TZ:-UTC}
     volumes:
-      - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ${DATA_DIR:-/var/lib/vps-smtp}/caddy:/data
       - ${DATA_DIR:-/var/lib/vps-smtp}/caddy-config:/config

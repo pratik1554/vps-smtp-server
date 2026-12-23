@@ -33,7 +33,12 @@ false) POSTFIX_INET_PROTOCOLS=ipv4 ;;
 esac
 export POSTFIX_INET_PROTOCOLS
 
-mkdir -p "$LOG_DIR" "$TLS_DIR" "$AGENT_STATE_DIR" "$DKIM_DIR" "$SINK_DIR"
+mkdir -p "$LOG_DIR" "$TLS_DIR" "$AGENT_STATE_DIR" "$DKIM_DIR" "$SINK_DIR" /run/rspamd
+if id _rspamd >/dev/null 2>&1; then
+	chown _rspamd:_rspamd /run/rspamd || true
+fi
+# A stale pidfile from an ungraceful restart would stop rsyslogd from starting.
+rm -f /run/rsyslogd.pid
 
 # The queue directory is a volume, so the subdirectories the package creates
 # at install time are missing on a fresh host. Create them explicitly;
@@ -93,7 +98,7 @@ fi
 # missing regexp map is fatal for Postfix, and a missing map makes Rspamd
 # complain on every message.
 touch "$POSTFIX_DIR/relay_domains" "$POSTFIX_DIR/transport" "$DOVECOT_DIR/users" \
-	"$RSPAMD_DIR/dkim_selectors.map" "$RSPAMD_DIR/dkim_paths.map"
+	"$RSPAMD_DIR/dkim_selectors.map" "$RSPAMD_DIR/dkim_paths.map" "$RSPAMD_DIR/from_auth.map"
 chmod 0600 "$DOVECOT_DIR/users"
 
 # --- TLS ---------------------------------------------------------------------
@@ -166,7 +171,9 @@ done
 [ -d /var/spool/postfix/private ] || die "Postfix did not create its private directory"
 
 start dovecot dovecot -F
-start rspamd rspamd -f
+# Rspamd refuses to run workers as root; name the distribution account
+# explicitly (the Ubuntu package creates the _rspamd user and group).
+start rspamd rspamd -f -u _rspamd -g _rspamd
 start agent /usr/local/bin/smtp-agent serve
 
 shutdown() {

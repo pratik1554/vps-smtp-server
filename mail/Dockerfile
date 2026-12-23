@@ -36,6 +36,8 @@ RUN apt-get update \
 
 COPY --from=build /out/smtp-agent /usr/local/bin/smtp-agent
 COPY mail/entrypoint.sh /usr/local/bin/mail-entrypoint
+COPY config/rspamd/local.d/ /etc/rspamd/local.d/
+COPY config/rspamd/override.d/ /etc/rspamd/override.d/
 
 RUN chmod 0755 /usr/local/bin/mail-entrypoint /usr/local/bin/smtp-agent \
 	&& mkdir -p /var/log/mail /var/lib/rspamd/dkim /var/lib/vps-smtp/mail

@@ -45,8 +45,10 @@ mailbox_size_limit = 0
 #
 #   * unauthenticated mail (port 25): accept only our own intake addresses
 #     (bounces@, dmarc@, postmaster@, abuse@) for registered domains;
-#   * authenticated mail (587/465): sender-domain allow list, per-user and
-#     per-domain daily quotas, recipient limit.
+#   * authenticated mail (587/465): sender-domain allow list, the suppression
+#     list and per-user and per-domain daily quotas. The per-message recipient
+#     limit is enforced natively by Postfix via smtpd_recipient_limit in
+#     master.cf.tmpl.
 #
 # Anything else falls through to reject_unauth_destination. This server is not
 # an open relay.

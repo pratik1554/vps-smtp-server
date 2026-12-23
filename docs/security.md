@@ -18,10 +18,22 @@ share the host network namespace.
 **Rspamd instead of OpenDKIM.** OpenDKIM has three unpatched vulnerabilities
 with public exploits (CVE-2026-100888, CVE-2026-100889, CVE-2026-101277) and
 its vendor has not responded. Rspamd is actively maintained and signs in the
-same milter role. It is configured to sign and do nothing else: the milter is
-attached to the submission ports only, a settings block limits authenticated
-mail to the DKIM signing symbol, and its action thresholds are pushed out of
-reach so it can never reject or mark a message.
+same milter role. It is configured to sign and to enforce one rule: a settings
+block limits authenticated mail to the DKIM signing symbol plus the
+`FROM_AUTH_DOMAIN` prefilter, and its action thresholds are pushed out of reach
+so its own scoring can never reject or mark a message.
+
+**The From: header is authorized before signing.** The policy service checks
+the envelope sender against the account's domains at RCPT time. The MIME
+`From:` header is checked by the `FROM_AUTH_DOMAIN` Rspamd rule after DATA and
+before DKIM signing: the mail agent renders `/etc/rspamd/from_auth.map` with
+one line per enabled account (`username domain1,domain2`), and the rule rejects
+the message when the authenticated user is unknown, has no allowed domain, or
+any `From:` address is outside those domains (an exact domain or a subdomain of
+one). Rspamd watches the map file, so no service reload is needed. As a second
+line of defense `dkim_signing.conf` sets `allow_hdrfrom_mismatch = false` and
+`allow_username_mismatch = false`, so a mismatch can never be signed even if
+the rule were disabled.
 
 **Fail closed on policy errors.** If the policy service does not answer, Postfix
 defers the message (`smtpd_policy_service_default_action = 451`). Mail is
@@ -64,12 +76,6 @@ we reject is never banned.
 
 ## Known gaps
 
-- **The From: header is not validated.** The envelope sender is checked against
-  the account's domains and against the registered domain list, and DKIM signs
-  the From: domain, but a client that sends a From: address in an unregistered
-  domain will produce unsigned mail. Enforcing this would need a milter that
-  inspects headers; Rspamd can do it with a `sign_condition` function if you
-  need it.
 - **The API has no rate limiting.** It is protected by a bearer token and can
   be restricted to a source network with `install.sh --allow-cidr`.
 - **No inbound filtering.** Mail that reaches the intake addresses is stored,

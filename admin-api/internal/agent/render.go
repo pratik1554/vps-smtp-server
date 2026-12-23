@@ -129,6 +129,77 @@ func (a *Agent) renderUsers(users []agentapi.User) (bool, error) {
 	return true, nil
 }
 
+// renderFromAuth writes the Rspamd map that authorizes From: header domains
+// per authenticated submission account. Each line is "username d1,d2,...".
+// An account without an allowed domain is omitted: Rspamd fails closed for
+// unknown users, so such an account cannot submit through Rspamd. Rspamd
+// watches the map file and reloads it on its own; no service reload is needed.
+// The caller must hold the mutex.
+func (a *Agent) renderFromAuth(users []agentapi.User) (bool, error) {
+	// Merge duplicate usernames (defensive: the API store keys users by name)
+	// so that the map never contains the same key twice.
+	allowed := map[string]map[string]bool{}
+	for _, u := range users {
+		name := strings.TrimSpace(u.Username)
+		if name == "" {
+			continue
+		}
+		// The map is whitespace-separated key/value lines, so a username must
+		// not contain whitespace, a comma or a line break.
+		if strings.ContainsAny(name, " \t\r\n\v\f,:") {
+			return false, fmt.Errorf("invalid username %q for from_auth map", name)
+		}
+		for _, raw := range u.Domains {
+			domain := model.NormalizeDomain(raw)
+			if domain == "" {
+				continue
+			}
+			if strings.ContainsAny(domain, " \t\r\n\v\f,:") {
+				return false, fmt.Errorf("invalid domain %q for user %q", raw, name)
+			}
+			if allowed[name] == nil {
+				allowed[name] = map[string]bool{}
+			}
+			allowed[name][domain] = true
+		}
+	}
+
+	names := make([]string, 0, len(allowed))
+	for name := range allowed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var b strings.Builder
+	for _, name := range names {
+		domains := make([]string, 0, len(allowed[name]))
+		for domain := range allowed[name] {
+			domains = append(domains, domain)
+		}
+		sort.Strings(domains)
+		b.WriteString(name)
+		b.WriteByte(' ')
+		b.WriteString(strings.Join(domains, ","))
+		b.WriteByte('\n')
+	}
+
+	data := []byte(b.String())
+	path := filepath.Join(a.cfg.RspamdConfDir, "from_auth.map")
+	same, err := fsutil.SameContent(path, data)
+	if err != nil {
+		return false, err
+	}
+	if same {
+		return false, nil
+	}
+	// The file is readable by the Rspamd worker, which runs as another user.
+	if err := writeFile(path, data, 0o644); err != nil {
+		return false, err
+	}
+	a.log.Info("wrote From header authorization map", "users", len(names))
+	return true, nil
+}
+
 // renderDomains writes the Rspamd DKIM maps and the Postfix maps that make the
 // registered domains authorised destinations. The caller must hold the mutex.
 func (a *Agent) renderDomains(doms []agentapi.DomainState) (bool, []agentapi.KeyInfo, []string, error) {

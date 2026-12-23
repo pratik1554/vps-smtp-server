@@ -144,12 +144,17 @@ type Suppression struct {
 }
 
 // BounceFailure is one recipient of a delivery status notification.
+// Category classifies the failure (user_unknown, permanent, temporary or
+// unknown) and Suppress reports whether it suppressed the recipient. Only
+// user_unknown (5.1.1) suppresses; Hard is true for any 5.x.x status.
 type BounceFailure struct {
 	FinalRecipient string `json:"final_recipient"`
 	Action         string `json:"action"`
 	Status         string `json:"status"`
 	Diagnostic     string `json:"diagnostic,omitempty"`
 	Hard           bool   `json:"hard"`
+	Category       string `json:"category,omitempty"`
+	Suppress       bool   `json:"suppress"`
 }
 
 // Bounce is a parsed delivery status notification.

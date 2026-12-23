@@ -79,11 +79,17 @@ Every recipient passes through the policy service before Postfix accepts it:
   `abuse@` at your own domains;
 - an authenticated account may only use sender domains it is allowed to use,
   and only registered ones;
+- the `From:` header must use one of those domains too: Rspamd rejects a
+  mismatch after DATA, before the message is DKIM signed;
+- an address on the suppression list is refused at submission time;
 - per-account and per-domain daily quotas, with a warm-up ramp that starts at
   50 messages and grows by 1.5x per day until it reaches the configured limit;
-- a per-message recipient limit;
 - mail addressed to your own domains is refused, because this server hosts no
   mailboxes.
+
+The per-message recipient limit (`SMTP_MAX_RECIPIENTS`) is enforced by Postfix
+itself, so the third recipient of an over-sized message is refused before the
+policy service is even asked.
 
 If the policy service cannot answer, mail is deferred and retried rather than
 accepted unchecked.
@@ -128,18 +134,24 @@ python3 scripts/smoke-test.py
 ```
 
 Test mode uses a self-signed certificate, skips ACME and routes all outbound
-mail to a sink, so nothing leaves the machine. The smoke test checks that
-unauthenticated relay is refused, that AUTH is hidden before STARTTLS, that a
-submitted message is DKIM signed with the right domain and selector, that the
-quota defers the third message, that bounces and DMARC reports are parsed, and
-that DKIM rotation works. CI runs the same test on every push.
+mail to a sink, so nothing leaves the machine. The smoke test asserts the exact
+SMTP reply for every refusal: unauthenticated relay, mail to a mailbox at your
+own domain, an envelope sender or `From:` header the account may not use, a
+message over the recipient limit, the daily quota, and a suppressed recipient.
+It also checks that AUTH is hidden before STARTTLS, that a submitted message is
+DKIM signed with the right domain and selector, that only a confirmed 5.1.1
+bounce suppresses an address, and that DKIM rotation works. CI runs the same
+test on every push.
+
+Useful variables: `SMOKE_DOMAIN`, `SMOKE_SECOND_DOMAIN`, `SMOKE_RECIPIENT_DOMAIN`
+(must have a real MX record, which is why it defaults to `gmail.com`) and
+`SMOKE_MAX_RECIPIENTS`, which must match the container's `SMTP_MAX_RECIPIENTS`.
 
 ## Known limitations
 
-- The From: header is not checked against registered domains. The envelope
-  sender is, and DKIM signs the From: domain, but a client that sends
-  `From: someone@elsewhere.example` will produce unsigned mail. Use a From:
-  address in a registered domain.
+- Only a confirmed 5.1.1 "user unknown" bounce suppresses an address. Other
+  permanent failures (mailbox full, policy rejection) are recorded and stay
+  mailable, because they can be fixed.
 - DMARC reports that arrive as zip archives are stored but not parsed.
 - There is no inbound spam filtering and no mailbox hosting. This is a relay.
 - IPv6 is off by default; enable it only with a matching IPv6 PTR record.

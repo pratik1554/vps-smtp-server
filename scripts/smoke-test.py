@@ -14,15 +14,24 @@ Environment:
     SINK_DIR                directory the sink transport writes to,
                             default /tmp/vps-smtp-log/sink
     SMOKE_DOMAIN            sending domain to register, default example.com
-    SMOKE_RECIPIENT_DOMAIN  domain to send to, default example.net
+    SMOKE_SECOND_DOMAIN     second registered domain, default example.org
+    SMOKE_RECIPIENT_DOMAIN  domain to send to, default gmail.com
+    SMOKE_MAX_RECIPIENTS    must match the container's SMTP_MAX_RECIPIENTS,
+                            default 50
 
-The sending and recipient domains must resolve in DNS, because the submission
-service rejects unknown recipient domains. Nothing is ever delivered: in test
-mode every outbound message is routed to the sink transport.
+The recipient domain must resolve in DNS (the submission service rejects
+unknown recipient domains), which is why the default is gmail.com rather than a
+documentation domain: those publish a null MX and are refused as senders too.
+Nothing is ever delivered: in test mode every outbound message is routed to the
+sink transport.
+
+Every refusal is asserted on the exact SMTP reply, so a change in the policy
+service, in Postfix or in Rspamd that alters what a client sees fails here.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import smtplib
@@ -35,8 +44,15 @@ import urllib.request
 API = os.environ.get("API_URL", "http://127.0.0.1:8080")
 SINK_DIR = os.environ.get("SINK_DIR", "/tmp/vps-smtp-log/sink")
 DOMAIN = os.environ.get("SMOKE_DOMAIN", "example.com")
-RECIPIENT_DOMAIN = os.environ.get("SMOKE_RECIPIENT_DOMAIN", "example.net")
-USERNAME = f"smoke@{DOMAIN}"
+SECOND_DOMAIN = os.environ.get("SMOKE_SECOND_DOMAIN", "example.org")
+RECIPIENT_DOMAIN = os.environ.get("SMOKE_RECIPIENT_DOMAIN", "gmail.com")
+MAX_RECIPIENTS = int(os.environ.get("SMOKE_MAX_RECIPIENTS", "50"))
+
+MAIN_USER = f"smoke@{DOMAIN}"
+QUOTA_USER = f"quota@{DOMAIN}"
+LIMIT_USER = f"limit@{DOMAIN}"
+ANY_USER = f"any@{DOMAIN}"
+OTHER_USER = f"other@{SECOND_DOMAIN}"
 
 failures = 0
 
@@ -103,7 +119,20 @@ def wait_for_sink(before: set, timeout: int = 60):
     return None
 
 
-def build_dsn() -> str:
+def sink_snapshot() -> set:
+    return set(os.listdir(SINK_DIR)) if os.path.isdir(SINK_DIR) else set()
+
+
+def build_message(from_header: str | None, to_addr: str, subject: str,
+                  body: str = "hello from the smoke test\r\n") -> str:
+    headers = []
+    if from_header is not None:
+        headers.append(f"From: {from_header}")
+    headers += [f"To: {to_addr}", f"Subject: {subject}", "", body]
+    return "\r\n".join(headers)
+
+
+def build_dsn(recipient: str, status: str, diagnostic: str) -> str:
     boundary = "SMOKEBOUND"
     lines = [
         "From: MAILER-DAEMON@remote.test",
@@ -121,10 +150,10 @@ def build_dsn() -> str:
         "",
         "Reporting-MTA: dns; remote.test",
         "",
-        f"Final-Recipient: rfc822; gone@{RECIPIENT_DOMAIN}",
+        f"Final-Recipient: rfc822; {recipient}",
         "Action: failed",
-        "Status: 5.1.1",
-        "Diagnostic-Code: smtp; 550 5.1.1 User unknown",
+        f"Status: {status}",
+        f"Diagnostic-Code: smtp; {diagnostic}",
         "",
         f"--{boundary}--",
         "",
@@ -162,13 +191,107 @@ def build_dmarc() -> str:
     return "\r\n".join(lines)
 
 
-def submit(message, username: str, password: str, sender: str, recipients: list) -> None:
-    with smtplib.SMTP("127.0.0.1", 587, timeout=30) as smtp:
+# --- SMTP helpers ------------------------------------------------------------
+
+
+def reply_text(reply) -> str:
+    code, message = reply
+    if isinstance(message, bytes):
+        message = message.decode("utf-8", "replace")
+    return f"{code} {message}".strip()
+
+
+def expect_reply(name: str, reply, code: int, text: str) -> None:
+    got = reply_text(reply)
+    want = f"{code} {text}"
+    check(name, got == want, f"got {got!r}, want {want!r}")
+
+
+def expect_code(name: str, reply, code: int) -> None:
+    check(name, reply[0] == code, f"got {reply_text(reply)!r}, want code {code}")
+
+
+@contextlib.contextmanager
+def session(username: str | None = None, password: str | None = None):
+    """A submission session: STARTTLS first, then AUTH when credentials given."""
+    smtp = smtplib.SMTP("127.0.0.1", 587, timeout=30)
+    try:
         smtp.ehlo("smoke.test")
         smtp.starttls(context=insecure_context())
         smtp.ehlo("smoke.test")
-        smtp.login(username, password)
-        smtp.sendmail(sender, recipients, message)
+        if username is not None:
+            smtp.login(username, password)
+        yield smtp
+    finally:
+        with contextlib.suppress(smtplib.SMTPException, OSError):
+            smtp.quit()
+
+
+@contextlib.contextmanager
+def inbound_session():
+    smtp = smtplib.SMTP("127.0.0.1", 25, timeout=30)
+    try:
+        smtp.ehlo("remote.test")
+        yield smtp
+    finally:
+        with contextlib.suppress(smtplib.SMTPException, OSError):
+            smtp.quit()
+
+
+def rcpt_replies(smtp, sender: str, recipients: list[str]) -> list:
+    expect_code("MAIL FROM is accepted", smtp.mail(sender), 250)
+    return [smtp.rcpt(recipient) for recipient in recipients]
+
+
+def deliver_inbound(sender: str, recipient: str, message: str, name: str) -> None:
+    """Sends one message to a port 25 intake address, asserting each reply."""
+    with inbound_session() as smtp:
+        expect_code(f"{name}: MAIL FROM is accepted", smtp.mail(sender), 250)
+        expect_code(f"{name}: RCPT TO is accepted", smtp.rcpt(recipient), 250)
+        expect_code(f"{name}: the message is accepted", smtp.data(message), 250)
+
+
+def deliver(username: str, password: str, sender: str, recipient: str,
+            message: str):
+    """Returns (stage, reply): stage is 'rcpt' or 'data'."""
+    with session(username, password) as smtp:
+        expect_code("MAIL FROM is accepted", smtp.mail(sender), 250)
+        reply = smtp.rcpt(recipient)
+        if reply[0] not in (250, 251):
+            return "rcpt", reply
+        return "data", smtp.data(message)
+
+
+def deliver_until_accepted(username: str, password: str, sender: str,
+                           recipient: str, message: str, timeout: int = 60):
+    """Submits until the message is accepted.
+
+    Rspamd reloads from_auth.map by watching the file, which is asynchronous
+    with the admin API call that created the account. A refusal that names the
+    From header authorization map is therefore retried; anything else is
+    returned to the caller for an exact assertion.
+    """
+    deadline = time.time() + timeout
+    last = None
+    while True:
+        stage, reply = deliver(username, password, sender, recipient, message)
+        if reply[0] in (250, 251):
+            return stage, reply
+        last = (stage, reply)
+        if "not authorized" not in reply_text(reply) or time.time() >= deadline:
+            return stage, reply
+        time.sleep(1)
+
+
+def wait_for_accepted(username: str, password: str, sender: str, recipient: str,
+                      message: str, name: str):
+    before = sink_snapshot()
+    stage, reply = deliver_until_accepted(username, password, sender, recipient, message)
+    check(name, stage == "data" and reply[0] == 250, f"got {reply_text(reply)!r}")
+    return wait_for_sink(before)
+
+
+# --- test body ---------------------------------------------------------------
 
 
 def main() -> int:
@@ -177,32 +300,58 @@ def main() -> int:
     check("the admin API reports a healthy stack", health.get("status") == "ok", health)
 
     print("\n== accounts and domains ==")
-    domain = api("POST", "/v1/domains", {"domain": DOMAIN}, expect=201)
+    # The domains are registered without a quota of their own so that the
+    # account-level quota test below is the only thing that can defer mail.
+    unlimited = {"daily_limit": 0, "ramp_start": 0, "ramp_growth": 0}
+    domain = api("POST", "/v1/domains", {"domain": DOMAIN, "quota": unlimited}, expect=201)
     selector = domain["keys"][0]["selector"]
     check("the domain is registered", domain["domain"] == DOMAIN, domain)
     check("a DKIM key was created", bool(selector), domain)
 
-    user = api(
-        "POST",
-        "/v1/users",
-        {"username": USERNAME, "domains": [DOMAIN], "daily_limit": 2},
-        expect=201,
-    )
-    password = user.get("password", "")
-    check("an SMTP account was created with a password", bool(password), user)
+    second = api("POST", "/v1/domains", {"domain": SECOND_DOMAIN, "quota": unlimited}, expect=201)
+    second_selector = second["keys"][0]["selector"]
+    check("a second domain is registered", second["domain"] == SECOND_DOMAIN, second)
+
+    # Every account is created up front: the agent rewrites from_auth.map with
+    # all accounts on every change, so once one account is accepted by Rspamd
+    # the map is known to contain the others too.
+    accounts = {}
+    for username, body in (
+        (MAIN_USER, {"username": MAIN_USER, "domains": [DOMAIN]}),
+        (QUOTA_USER, {"username": QUOTA_USER, "domains": [DOMAIN], "daily_limit": 2}),
+        (LIMIT_USER, {"username": LIMIT_USER, "domains": [DOMAIN]}),
+        # An account without a domain list may use every registered domain.
+        (ANY_USER, {"username": ANY_USER}),
+        (OTHER_USER, {"username": OTHER_USER, "domains": [SECOND_DOMAIN]}),
+    ):
+        user = api("POST", "/v1/users", body, expect=201)
+        accounts[username] = user.get("password", "")
+        check(f"account {username} was created with a password", bool(accounts[username]), user)
+
+    main_pw = accounts[MAIN_USER]
+    quota_pw = accounts[QUOTA_USER]
+    limit_pw = accounts[LIMIT_USER]
+    any_pw = accounts[ANY_USER]
+    other_pw = accounts[OTHER_USER]
 
     print("\n== the server is not an open relay ==")
-    try:
-        with smtplib.SMTP("127.0.0.1", 25, timeout=30) as smtp:
-            smtp.ehlo("smoke.test")
-            smtp.sendmail(
-                "attacker@example.org",
-                [f"victim@{RECIPIENT_DOMAIN}"],
-                "Subject: relay attempt\r\n\r\nbody\r\n",
-            )
-        check("an unauthenticated relay attempt is refused", False, "it was accepted")
-    except smtplib.SMTPException:
-        check("an unauthenticated relay attempt is refused", True)
+    with inbound_session() as smtp:
+        replies = rcpt_replies(smtp, "attacker@example.org", [f"victim@{RECIPIENT_DOMAIN}"])
+        expect_reply(
+            "an unauthenticated relay attempt is refused",
+            replies[0],
+            554,
+            f"5.7.1 <victim@{RECIPIENT_DOMAIN}>: Relay access denied",
+        )
+
+    with inbound_session() as smtp:
+        replies = rcpt_replies(smtp, "attacker@example.org", [f"someone@{DOMAIN}"])
+        expect_reply(
+            "inbound mail to a mailbox at our domain is refused",
+            replies[0],
+            550,
+            f"5.1.1 <someone@{DOMAIN}>: Recipient address rejected: mailbox unavailable",
+        )
 
     print("\n== authentication requires TLS ==")
     with smtplib.SMTP("127.0.0.1", 587, timeout=30) as smtp:
@@ -210,19 +359,11 @@ def main() -> int:
         check("AUTH is not offered before STARTTLS", "auth" not in smtp.esmtp_features, smtp.esmtp_features)
 
     print("\n== authenticated submission and DKIM ==")
-    message = (
-        f"From: sender@{DOMAIN}\r\n"
-        f"To: recipient@{RECIPIENT_DOMAIN}\r\n"
-        "Subject: smoke test\r\n"
-        "\r\n"
-        "hello from the smoke test\r\n"
+    message = build_message(f"sender@{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}", "smoke test")
+    sink_file = wait_for_accepted(
+        MAIN_USER, main_pw, f"sender@{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+        message, "an authenticated message is accepted",
     )
-
-    before = set(os.listdir(SINK_DIR)) if os.path.isdir(SINK_DIR) else set()
-    submit(message, USERNAME, password, f"sender@{DOMAIN}", [f"recipient@{RECIPIENT_DOMAIN}"])
-    check("the message was accepted", True)
-
-    sink_file = wait_for_sink(before)
     check("the message reached the sink", sink_file is not None, SINK_DIR)
     if sink_file:
         with open(sink_file, encoding="utf-8", errors="replace") as handle:
@@ -232,59 +373,234 @@ def main() -> int:
         check(f"the signature uses d={DOMAIN}", f"d={DOMAIN}" in raw, raw[:300])
         check(f"the signature uses s={selector}", f"s={selector}" in raw, raw[:300])
 
-    print("\n== daily quota ==")
-    try:
-        submit(message, USERNAME, password, f"sender@{DOMAIN}", [f"recipient@{RECIPIENT_DOMAIN}"])
-        check("the second message is accepted", True)
-    except smtplib.SMTPException as exc:
-        check("the second message is accepted", False, str(exc))
-
-    try:
-        submit(message, USERNAME, password, f"sender@{DOMAIN}", [f"recipient@{RECIPIENT_DOMAIN}"])
-        check("the third message is deferred by the quota", False, "it was accepted")
-    except smtplib.SMTPException:
-        check("the third message is deferred by the quota", True)
-
-    print("\n== sender and recipient rules ==")
-    try:
-        submit(message, USERNAME, password, f"sender@{DOMAIN}", [f"someone@{DOMAIN}"])
-        check("mail to a mailbox at our own domain is refused", False, "it was accepted")
-    except smtplib.SMTPException:
-        check("mail to a mailbox at our own domain is refused", True)
-
-    try:
-        submit(message, USERNAME, password, "sender@not-registered.test", [f"recipient@{RECIPIENT_DOMAIN}"])
-        check("an unregistered sender domain is refused", False, "it was accepted")
-    except smtplib.SMTPException:
-        check("an unregistered sender domain is refused", True)
-
-    print("\n== bounce intake ==")
-    with smtplib.SMTP("127.0.0.1", 25, timeout=30) as smtp:
-        smtp.ehlo("remote.test")
-        smtp.sendmail("MAILER-DAEMON@remote.test", [f"bounces@{DOMAIN}"], build_dsn())
-
-    bounces = wait_for(lambda: api("GET", "/v1/bounces?limit=10"), lambda b: len(b) > 0)
-    check("the bounce was stored", bool(bounces), bounces)
-    if bounces:
-        failure = bounces[0]["failures"][0]
-        check(
-            "the failed recipient was parsed",
-            failure["final_recipient"] == f"gone@{RECIPIENT_DOMAIN}",
-            failure,
-        )
-        check("the bounce was recognised as permanent", failure["hard"] is True, failure)
-
-    suppressions = api("GET", "/v1/suppressions?limit=10")
-    check(
-        "the hard bounce suppressed the address",
-        any(s["email"] == f"gone@{RECIPIENT_DOMAIN}" for s in suppressions),
-        suppressions,
+    print("\n== the From header must belong to the account ==")
+    spoofed = build_message("spoof@evil.test", f"recipient@{RECIPIENT_DOMAIN}", "spoofed")
+    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
+                           f"recipient@{RECIPIENT_DOMAIN}", spoofed)
+    check("the mismatch is caught after DATA", stage == "data", stage)
+    expect_reply(
+        "a From header in an unregistered domain is refused",
+        reply,
+        554,
+        "5.7.1 From header domain <evil.test> is not authorized for this account",
     )
 
+    cross = build_message(f"boss@{SECOND_DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}", "cross domain")
+    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
+                           f"recipient@{RECIPIENT_DOMAIN}", cross)
+    expect_reply(
+        "a From header in another registered domain is refused",
+        reply,
+        554,
+        f"5.7.1 From header domain <{SECOND_DOMAIN}> is not authorized for this account",
+    )
+
+    two_from = (
+        f"From: sender@{DOMAIN}\r\n"
+        "From: spoof@evil.test\r\n"
+        f"To: recipient@{RECIPIENT_DOMAIN}\r\n"
+        "Subject: two from headers\r\n"
+        "\r\nbody\r\n"
+    )
+    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
+                           f"recipient@{RECIPIENT_DOMAIN}", two_from)
+    expect_reply(
+        "a second From header outside the account is refused",
+        reply,
+        554,
+        "5.7.1 From header domain <evil.test> is not authorized for this account",
+    )
+
+    no_from = build_message(None, f"recipient@{RECIPIENT_DOMAIN}", "no from header")
+    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
+                           f"recipient@{RECIPIENT_DOMAIN}", no_from)
+    expect_reply(
+        "a message without a From header is refused",
+        reply,
+        554,
+        "5.7.1 Message has no valid From header address",
+    )
+
+    subdomain = build_message(f"news@sub.{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}", "subdomain")
+    sink_file = wait_for_accepted(
+        MAIN_USER, main_pw, f"news@sub.{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+        subdomain, "a subdomain From header is accepted",
+    )
+    if sink_file:
+        with open(sink_file, encoding="utf-8", errors="replace") as handle:
+            raw = handle.read()
+        check(f"the subdomain message is signed with d={DOMAIN}", f"d={DOMAIN}" in raw, raw[:300])
+
+    print("\n== sender domain rules ==")
+    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{SECOND_DOMAIN}",
+                           f"recipient@{RECIPIENT_DOMAIN}", message)
+    check("the envelope sender rule applies at RCPT", stage == "rcpt", stage)
+    expect_reply(
+        "an envelope sender domain the account may not use is refused",
+        reply,
+        550,
+        f"5.7.1 <recipient@{RECIPIENT_DOMAIN}>: Recipient address rejected: "
+        f"Sender domain <{SECOND_DOMAIN}> is not permitted for this account",
+    )
+
+    stage, reply = deliver(ANY_USER, any_pw, "sender@unknown.test",
+                           f"recipient@{RECIPIENT_DOMAIN}", message)
+    expect_reply(
+        "an unregistered envelope sender domain is refused",
+        reply,
+        550,
+        f"5.7.1 <recipient@{RECIPIENT_DOMAIN}>: Recipient address rejected: "
+        "Sender domain <unknown.test> is not registered on this server",
+    )
+
+    unrestricted = build_message(f"hello@{SECOND_DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+                                 "unrestricted account")
+    wait_for_accepted(
+        ANY_USER, any_pw, f"hello@{SECOND_DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+        unrestricted, "an account without a domain list may use any registered domain",
+    )
+
+    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}", f"someone@{DOMAIN}", message)
+    expect_reply(
+        "mail to a mailbox at our own domain is refused",
+        reply,
+        550,
+        f"5.1.1 <someone@{DOMAIN}>: Recipient address rejected: mailbox unavailable",
+    )
+
+    other_message = build_message(f"hello@{SECOND_DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+                                  "second domain")
+    sink_file = wait_for_accepted(
+        OTHER_USER, other_pw, f"hello@{SECOND_DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+        other_message, "the second domain account can send",
+    )
+    if sink_file:
+        with open(sink_file, encoding="utf-8", errors="replace") as handle:
+            raw = handle.read()
+        check(f"the second domain is signed with d={SECOND_DOMAIN}", f"d={SECOND_DOMAIN}" in raw, raw[:300])
+        check(f"the second domain uses s={second_selector}", f"s={second_selector}" in raw, raw[:300])
+
+    print(f"\n== per-message recipient limit ({MAX_RECIPIENTS}) ==")
+    with session(LIMIT_USER, limit_pw) as smtp:
+        expect_code("MAIL FROM is accepted", smtp.mail(f"sender@{DOMAIN}"), 250)
+        for i in range(MAX_RECIPIENTS):
+            reply = smtp.rcpt(f"rcpt{i}@{RECIPIENT_DOMAIN}")
+            if reply[0] != 250:
+                check(f"recipient {i + 1} of {MAX_RECIPIENTS} is accepted", False, reply_text(reply))
+                break
+        else:
+            check(f"the first {MAX_RECIPIENTS} recipients are accepted", True)
+        reply = smtp.rcpt(f"one-too-many@{RECIPIENT_DOMAIN}")
+        expect_reply(
+            "one recipient over the limit is refused by Postfix",
+            reply,
+            452,
+            "4.5.3 Error: too many recipients",
+        )
+        expect_code("the transaction can be reset", smtp.rset(), 250)
+
+    print("\n== daily quota ==")
+    for i in range(2):
+        quota_message = build_message(f"sender@{DOMAIN}", f"quota{i}@{RECIPIENT_DOMAIN}",
+                                      f"quota {i}")
+        stage, reply = deliver(QUOTA_USER, quota_pw, f"sender@{DOMAIN}",
+                               f"quota{i}@{RECIPIENT_DOMAIN}", quota_message)
+        check(f"quota message {i + 1} of 2 is accepted", stage == "data" and reply[0] == 250,
+              reply_text(reply))
+
+    quota_message = build_message(f"sender@{DOMAIN}", f"quota2@{RECIPIENT_DOMAIN}", "quota 3")
+    stage, reply = deliver(QUOTA_USER, quota_pw, f"sender@{DOMAIN}",
+                           f"quota2@{RECIPIENT_DOMAIN}", quota_message)
+    check("the quota is enforced at RCPT", stage == "rcpt", stage)
+    expect_reply(
+        "the third message is deferred by the quota",
+        reply,
+        450,
+        f"4.7.1 <quota2@{RECIPIENT_DOMAIN}>: Recipient address rejected: "
+        f"Daily sending limit reached for {QUOTA_USER}",
+    )
+
+    print("\n== bounce intake and classification ==")
+    bounces = [
+        (f"gone@{RECIPIENT_DOMAIN}", "5.1.1", "550 5.1.1 User unknown"),
+        (f"full@{RECIPIENT_DOMAIN}", "5.2.2", "552 5.2.2 Mailbox full"),
+        (f"blocked@{RECIPIENT_DOMAIN}", "5.7.1", "550 5.7.1 Message rejected by policy"),
+        (f"temp@{RECIPIENT_DOMAIN}", "4.2.2", "452 4.2.2 Mailbox full"),
+    ]
+    with inbound_session() as smtp:
+        for recipient, status, diagnostic in bounces:
+            expect_code(f"bounce for {recipient}: MAIL FROM is accepted",
+                        smtp.mail("MAILER-DAEMON@remote.test"), 250)
+            expect_code(f"bounce for {recipient}: RCPT TO is accepted",
+                        smtp.rcpt(f"bounces@{DOMAIN}"), 250)
+            expect_code(f"bounce for {recipient}: the message is accepted",
+                        smtp.data(build_dsn(recipient, status, diagnostic)), 250)
+
+    wanted = {recipient for recipient, _, _ in bounces}
+
+    def stored_failures():
+        out = {}
+        for bounce in api("GET", "/v1/bounces?limit=50"):
+            for failure in bounce.get("failures", []):
+                out[failure["final_recipient"]] = failure
+        return out
+
+    found = wait_for(lambda: stored_failures(), lambda f: wanted.issubset(f), timeout=90)
+    check("every bounce was stored", wanted.issubset(found), sorted(found))
+
+    expected = {
+        f"gone@{RECIPIENT_DOMAIN}": ("5.1.1", True, True, "user_unknown"),
+        f"full@{RECIPIENT_DOMAIN}": ("5.2.2", True, False, "permanent"),
+        f"blocked@{RECIPIENT_DOMAIN}": ("5.7.1", True, False, "permanent"),
+        f"temp@{RECIPIENT_DOMAIN}": ("4.2.2", False, False, "temporary"),
+    }
+    for recipient, (status, hard, suppress, category) in expected.items():
+        failure = found.get(recipient)
+        if failure is None:
+            check(f"the failure for {recipient} was parsed", False, sorted(found))
+            continue
+        check(f"{status} for {recipient} was parsed", failure["status"] == status, failure)
+        check(f"{status} for {recipient} has hard={hard}", failure["hard"] is hard, failure)
+        check(f"{status} for {recipient} has suppress={suppress}", failure["suppress"] is suppress, failure)
+        check(f"{status} for {recipient} has category {category}", failure["category"] == category, failure)
+
+    suppressions = wait_for(
+        lambda: api("GET", "/v1/suppressions?limit=50"),
+        lambda s: any(entry["email"] == f"gone@{RECIPIENT_DOMAIN}" for entry in s),
+        timeout=60,
+    )
+    emails = {entry["email"] for entry in suppressions}
+    check("the 5.1.1 bounce suppressed the address", f"gone@{RECIPIENT_DOMAIN}" in emails, suppressions)
+    check("5.2.2 and 5.7.1 did not suppress", not (emails & {
+        f"full@{RECIPIENT_DOMAIN}", f"blocked@{RECIPIENT_DOMAIN}", f"temp@{RECIPIENT_DOMAIN}",
+    }), suppressions)
+
+    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
+                           f"gone@{RECIPIENT_DOMAIN}", message)
+    check("the suppression is enforced at RCPT", stage == "rcpt", stage)
+    expect_reply(
+        "a suppressed recipient is refused at submission time",
+        reply,
+        550,
+        f"5.1.1 <gone@{RECIPIENT_DOMAIN}>: Recipient address rejected: "
+        "address is suppressed after a previous bounce",
+    )
+
+    with session(MAIN_USER, main_pw) as smtp:
+        replies = rcpt_replies(smtp, f"sender@{DOMAIN}", [
+            f"full@{RECIPIENT_DOMAIN}",
+            f"blocked@{RECIPIENT_DOMAIN}",
+            f"temp@{RECIPIENT_DOMAIN}",
+        ])
+        for recipient, reply in zip(
+            (f"full@{RECIPIENT_DOMAIN}", f"blocked@{RECIPIENT_DOMAIN}", f"temp@{RECIPIENT_DOMAIN}"),
+            replies,
+        ):
+            check(f"{recipient} is still mailable", reply[0] == 250, reply_text(reply))
+        expect_code("the transaction can be reset", smtp.rset(), 250)
+
     print("\n== DMARC intake ==")
-    with smtplib.SMTP("127.0.0.1", 25, timeout=30) as smtp:
-        smtp.ehlo("remote.test")
-        smtp.sendmail("noreply@remote.test", [f"dmarc@{DOMAIN}"], build_dmarc())
+    deliver_inbound("noreply@remote.test", f"dmarc@{DOMAIN}", build_dmarc(), "DMARC report")
 
     reports = wait_for(lambda: api("GET", "/v1/dmarc/reports?limit=10"), lambda r: len(r) > 0)
     check("the DMARC report was stored", bool(reports), reports)

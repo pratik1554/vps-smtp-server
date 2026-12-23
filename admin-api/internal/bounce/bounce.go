@@ -12,7 +12,21 @@ import (
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/mimeutil"
 )
 
-// Failure is one recipient of a delivery status notification.
+// Failure categories. Only a confirmed 5.1.1 "user unknown" is safe to
+// suppress: other permanent failures (mailbox full, policy rejection, ...) can
+// be fixed, so they are recorded but must not stop future mail.
+const (
+	CategoryUserUnknown = "user_unknown"
+	CategoryPermanent   = "permanent"
+	CategoryTemporary   = "temporary"
+	CategoryUnknown     = "unknown"
+)
+
+// Failure is one recipient of a delivery status notification. Category
+// classifies the status code and Suppress reports whether the recipient should
+// be added to the suppression list. Hard is kept for compatibility with API
+// clients: it is true for any 5.x.x status (and for "Action: failed" without a
+// status), which is broader than the suppression decision.
 type Failure struct {
 	FinalRecipient    string
 	OriginalRecipient string
@@ -20,6 +34,8 @@ type Failure struct {
 	Status            string
 	Diagnostic        string
 	Hard              bool
+	Category          string
+	Suppress          bool
 }
 
 // Report is what a delivery status notification says.
@@ -118,23 +134,38 @@ func failureFrom(fields map[string]string) (Failure, bool) {
 	if f.FinalRecipient == "" && f.OriginalRecipient == "" && f.Status == "" && f.Action == "" {
 		return Failure{}, false
 	}
-	f.Hard = isHard(f)
+	f.Category, f.Hard, f.Suppress = classify(f)
 	return f, true
 }
 
-// isHard reports whether the failure is permanent. A 5.x.x status is; a 4.x.x
-// status is transient and must not suppress the address. A notification that
-// says "failed" without a status is treated as permanent, because continuing
-// to mail an address that a receiver has given up on damages reputation.
-func isHard(f Failure) bool {
+// classify maps a failure's status code to a category and to the permanent
+// (Hard) and suppression decisions. A 5.1.1 status is the only one that
+// suppresses; any other 5.x.x is permanent but recorded only; 4.x.x is
+// temporary; an absent or malformed status is record-only.
+func classify(f Failure) (category string, hard, suppress bool) {
+	code := statusCode(f.Status)
 	switch {
-	case strings.HasPrefix(f.Status, "5."):
-		return true
-	case strings.HasPrefix(f.Status, "4."):
-		return false
+	case code == "5.1.1":
+		return CategoryUserUnknown, true, true
+	case strings.HasPrefix(code, "5."):
+		return CategoryPermanent, true, false
+	case strings.HasPrefix(code, "4."):
+		return CategoryTemporary, false, false
 	default:
-		return f.Action == "failed"
+		// Keep the historical Hard behaviour for "Action: failed" without a
+		// status, but never suppress without a confirmed 5.1.1.
+		return CategoryUnknown, f.Action == "failed", false
 	}
+}
+
+// statusCode takes the numeric status code from a Status field, dropping any
+// trailing comment or whitespace.
+func statusCode(status string) string {
+	status = strings.TrimSpace(status)
+	if i := strings.IndexAny(status, " \t("); i >= 0 {
+		status = status[:i]
+	}
+	return status
 }
 
 func cleanAddress(v string) string {

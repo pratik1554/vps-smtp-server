@@ -91,8 +91,8 @@ domain is not being signed correctly.
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/v1/inbound` | Every message that reached the intake, newest first. |
-| `GET` | `/v1/bounces` | Parsed delivery status notifications. |
-| `GET` | `/v1/suppressions` | Addresses suppressed by hard bounces. |
+| `GET` | `/v1/bounces` | Parsed delivery status notifications. Each failure has `status`, `hard`, `category` (`user_unknown`, `permanent`, `temporary`, `unknown`) and `suppress`. |
+| `GET` | `/v1/suppressions` | Addresses suppressed by a confirmed 5.1.1 bounce. |
 | `DELETE` | `/v1/suppressions/{email}` | Remove an address from the suppression list. |
 | `GET` | `/v1/dmarc/reports` | Metadata of the DMARC aggregate reports received. |
 

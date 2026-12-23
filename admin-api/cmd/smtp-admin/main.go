@@ -49,8 +49,7 @@ func run() error {
 
 	ag := agentclient.New(cfg.AgentURL, cfg.AgentToken)
 	pol := policy.New(st, logger, policy.Options{
-		MaxRecipients: cfg.MaxRecipients,
-		Hostname:      cfg.SMTPHostname,
+		Hostname: cfg.SMTPHostname,
 	})
 	srv := api.New(api.Config{
 		AdminToken:     cfg.AdminToken,
@@ -59,7 +58,6 @@ func run() error {
 		PrimaryDomain:  cfg.PrimaryDomain,
 		PublicIP:       cfg.PublicIP,
 		SelectorPrefix: cfg.SelectorPrefix,
-		MaxRecipients:  cfg.MaxRecipients,
 		DefaultQuota:   cfg.DefaultQuota,
 	}, st, ag, pol.Metrics(), logger)
 

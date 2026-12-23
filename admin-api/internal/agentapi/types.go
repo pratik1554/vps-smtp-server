@@ -9,9 +9,13 @@ import (
 )
 
 // User is a submission credential to render into the Dovecot password file.
+// Domains lists the registered domains whose From: headers the account may
+// use; the agent renders it into Rspamd's from_auth.map. An empty list means
+// the account may not send yet (no registered domain matched).
 type User struct {
-	Username string `json:"username"`
-	Hash     string `json:"hash"`
+	Username string   `json:"username"`
+	Hash     string   `json:"hash"`
+	Domains  []string `json:"domains,omitempty"`
 }
 
 // DomainState is the DKIM signing state the agent must apply for one domain.
@@ -41,10 +45,11 @@ type KeyInfo struct {
 
 // ApplyResult reports what an Apply call changed.
 type ApplyResult struct {
-	UsersChanged   bool      `json:"users_changed"`
-	DomainsChanged bool      `json:"domains_changed"`
-	Keys           []KeyInfo `json:"keys"`
-	Warnings       []string  `json:"warnings,omitempty"`
+	UsersChanged    bool      `json:"users_changed"`
+	DomainsChanged  bool      `json:"domains_changed"`
+	FromAuthChanged bool      `json:"from_auth_changed"`
+	Keys            []KeyInfo `json:"keys"`
+	Warnings        []string  `json:"warnings,omitempty"`
 }
 
 // QueueRecipient is one pending recipient of a queued message.

@@ -1,11 +1,65 @@
 package api
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 )
+
+func TestDesiredStateResolvesAllowedDomains(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	for _, d := range []model.Domain{
+		{Name: "example.com", Keys: []model.DKIMKey{{Selector: "s1", Active: true}}, CreatedAt: now},
+		{Name: "sub.example.com", CreatedAt: now},
+		{Name: "other.test", CreatedAt: now},
+	} {
+		if err := st.UpsertDomain(d); err != nil {
+			t.Fatalf("upsert domain %s: %v", d.Name, err)
+		}
+	}
+	users := []model.User{
+		{Username: "all@example.com", Hash: "h", Enabled: true},
+		{Username: "only@example.com", Hash: "h", Domains: []string{"example.com"}, Enabled: true},
+		{Username: "sub@example.com", Hash: "h", Domains: []string{"sub.example.com"}, Enabled: true},
+		{Username: "off@example.com", Hash: "h", Enabled: false},
+	}
+	for _, u := range users {
+		if err := st.UpsertUser(u); err != nil {
+			t.Fatalf("upsert user %s: %v", u.Username, err)
+		}
+	}
+
+	s := &Server{st: st}
+	state := s.desiredState()
+	if len(state.Users) != 3 {
+		t.Fatalf("got %d enabled users, want 3: %+v", len(state.Users), state.Users)
+	}
+
+	got := map[string]string{}
+	for _, u := range state.Users {
+		got[u.Username] = strings.Join(u.Domains, ",")
+	}
+	want := map[string]string{
+		"all@example.com":  "example.com,other.test,sub.example.com",
+		"only@example.com": "example.com,sub.example.com",
+		"sub@example.com":  "sub.example.com",
+	}
+	for name, domains := range want {
+		if got[name] != domains {
+			t.Errorf("user %s effective domains = %q, want %q", name, got[name], domains)
+		}
+	}
+	if _, ok := got["off@example.com"]; ok {
+		t.Error("a disabled user must not be sent to the agent")
+	}
+}
 
 func TestPruneKeys(t *testing.T) {
 	now := time.Now()

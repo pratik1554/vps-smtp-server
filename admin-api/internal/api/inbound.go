@@ -86,17 +86,20 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 					Status:         f.Status,
 					Diagnostic:     f.Diagnostic,
 					Hard:           f.Hard,
+					Category:       f.Category,
+					Suppress:       f.Suppress,
 				})
 				if b.OriginalRecipient == "" {
 					b.OriginalRecipient = f.OriginalRecipient
 				}
-				// A permanent failure means the address is gone. Keeping it on
-				// the suppression list is what stops the next campaign from
-				// mailing it again and damaging the sending reputation.
-				if f.Hard && f.FinalRecipient != "" {
+				// Only a confirmed 5.1.1 "user unknown" suppresses the
+				// address. Other permanent failures (mailbox full, policy
+				// rejection) are recorded but left mailable: they can be
+				// fixed, and suppressing them would lose legitimate mail.
+				if f.Suppress && f.FinalRecipient != "" {
 					if err := s.st.AddSuppression(model.Suppression{
 						Email:  f.FinalRecipient,
-						Reason: "hard bounce",
+						Reason: "user unknown (5.1.1)",
 						Status: f.Status,
 						At:     now,
 					}); err != nil {

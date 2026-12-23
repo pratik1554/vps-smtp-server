@@ -34,7 +34,6 @@ type Config struct {
 	PrimaryDomain  string
 	PublicIP       string
 	SelectorPrefix string
-	MaxRecipients  int
 	DefaultQuota   model.Quota
 }
 
@@ -121,15 +120,32 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 // --- reconciliation ---------------------------------------------------------
 
 // desiredState is the specification the mail agent renders its files from.
+//
+// A user with an empty Domains list may use any registered sending domain, so
+// the effective list sent to the agent is resolved here: for each enabled
+// account, every registered domain that the account allows (exact or
+// subdomain match). The list is sorted because the store returns domains
+// sorted and the agent renders it deterministically.
 func (s *Server) desiredState() agentapi.State {
 	st := agentapi.State{Users: []agentapi.User{}, Domains: []agentapi.DomainState{}}
+	domains := s.st.Domains()
 	for _, u := range s.st.Users() {
 		if !u.Enabled {
 			continue
 		}
-		st.Users = append(st.Users, agentapi.User{Username: u.Username, Hash: u.Hash})
+		allowed := make([]string, 0, len(domains))
+		for _, d := range domains {
+			if u.AllowsDomain(d.Name) {
+				allowed = append(allowed, d.Name)
+			}
+		}
+		st.Users = append(st.Users, agentapi.User{
+			Username: u.Username,
+			Hash:     u.Hash,
+			Domains:  allowed,
+		})
 	}
-	for _, d := range s.st.Domains() {
+	for _, d := range domains {
 		ds := agentapi.DomainState{Domain: d.Name}
 		if k := d.ActiveKey(); k != nil {
 			ds.ActiveSelector = k.Selector

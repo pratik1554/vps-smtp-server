@@ -136,7 +136,6 @@ type Admin struct {
 	PrimaryDomain  string
 	PublicIP       string
 	SelectorPrefix string
-	MaxRecipients  int
 	DefaultQuota   model.Quota
 }
 
@@ -167,10 +166,6 @@ func LoadAdmin() (Admin, error) {
 	c.AgentURL = envString("AGENT_URL", "http://127.0.0.1:9081")
 	c.PublicIP = envString("PUBLIC_IP", "")
 	c.SelectorPrefix = envString("DKIM_SELECTOR_PREFIX", "s")
-
-	if c.MaxRecipients, err = envInt("SMTP_MAX_RECIPIENTS", 50); err != nil {
-		return c, err
-	}
 
 	limit, err := envInt("DEFAULT_DAILY_LIMIT", 500)
 	if err != nil {

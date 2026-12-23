@@ -135,6 +135,12 @@ func (a *Agent) Apply(ctx context.Context, st agentapi.State) (agentapi.ApplyRes
 		}
 	}
 
+	fromAuthChanged, err := a.renderFromAuth(st.Users)
+	if err != nil {
+		return res, err
+	}
+	res.FromAuthChanged = fromAuthChanged
+
 	domainsChanged, keys, warnings, err := a.renderDomains(st.Domains)
 	if err != nil {
 		return res, err

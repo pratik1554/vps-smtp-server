@@ -11,11 +11,22 @@
 //   - unauthenticated mail on port 25, which may only reach our own intake
 //     addresses (bounces@, dmarc@, postmaster@, abuse@) for registered domains;
 //   - authenticated submissions on ports 587 and 465, which are checked against
-//     the account's sender domains, the per-message recipient limit and the
-//     daily quotas that implement the warm-up schedule.
+//     the account's sender domains, the suppression list and the daily quotas
+//     that implement the warm-up schedule. The per-message recipient limit is
+//     enforced by Postfix itself (smtpd_recipient_limit in master.cf).
 //
 // The service fails closed: if a decision cannot be made, mail is deferred and
 // retried rather than accepted without the checks.
+//
+// Answers are Postfix access(5) actions. A refusal is returned as a numeric
+// SMTP reply so that the client sees exactly the code and enhanced status we
+// intend: "action=550 5.7.1 Sender domain <x> is not permitted for this
+// account". Postfix sends it as
+//
+//	550 5.7.1 <recipient>: Recipient address rejected: Sender domain <x> is not permitted for this account
+//
+// The action names "reject" and "defer" must not be used: Postfix ignores any
+// code in their text and substitutes its own (554/450 with 5.7.1/4.7.1).
 package policy
 
 import (
@@ -24,7 +35,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,8 +50,6 @@ const (
 
 // Options configures the service.
 type Options struct {
-	// MaxRecipients is the per-message recipient limit. Zero disables it.
-	MaxRecipients int
 	// Hostname is the mail hostname, which is treated as one of our own
 	// domains so that postmaster@<mail hostname> is accepted.
 	Hostname string
@@ -174,7 +182,12 @@ func readRequest(r *bufio.Reader) (map[string]string, error) {
 
 func (s *Server) decide(a map[string]string) string {
 	s.metrics.inc("requests")
-	if a["request"] != "smtpd_recipient" {
+	// Postfix's smtpd(8) sends request=smtpd_access_policy for every policy
+	// query; older releases and our own tests used the request name as the
+	// phase, so accept that spelling too. Everything else is not ours.
+	switch a["request"] {
+	case "smtpd_access_policy", "smtpd_recipient":
+	default:
 		return "dunno"
 	}
 	user := strings.TrimSpace(a["sasl_username"])
@@ -182,7 +195,7 @@ func (s *Server) decide(a map[string]string) string {
 	if user == "" {
 		return s.inbound(recipient)
 	}
-	return s.submission(user, strings.TrimSpace(a["sender"]), recipient, a)
+	return s.submission(user, strings.TrimSpace(a["sender"]), recipient)
 }
 
 // inbound handles unauthenticated mail on port 25.
@@ -196,18 +209,18 @@ func (s *Server) inbound(recipient string) string {
 	}
 	if _, ok := s.intake[intakeLocalPart(recipient)]; !ok {
 		s.metrics.inc("inbound_rejected")
-		return "reject 550 5.1.1 <" + recipient + ">: Recipient address rejected: mailbox unavailable"
+		return "550 5.1.1 mailbox unavailable"
 	}
 	s.metrics.inc("inbound_accepted")
 	return "ok"
 }
 
 // submission handles authenticated mail on ports 587 and 465.
-func (s *Server) submission(user, sender, recipient string, a map[string]string) string {
+func (s *Server) submission(user, sender, recipient string) string {
 	u, ok := s.st.User(user)
 	if !ok || !u.Enabled {
 		s.metrics.inc("submission_unknown_user")
-		return "reject 535 5.7.8 Authentication credentials invalid"
+		return "550 5.7.1 Submission account <" + user + "> is not registered or is disabled"
 	}
 
 	// An authenticated client has no reason to send with an empty envelope
@@ -215,21 +228,21 @@ func (s *Server) submission(user, sender, recipient string, a map[string]string)
 	// quota accounting.
 	if sender == "" {
 		s.metrics.inc("submission_no_sender")
-		return "reject 550 5.7.1 An envelope sender is required for authenticated submission"
+		return "550 5.7.1 An envelope sender is required for authenticated submission"
 	}
 	senderDomain := domainOf(sender)
 	if senderDomain == "" {
 		s.metrics.inc("submission_invalid_sender")
-		return "reject 550 5.7.1 Invalid envelope sender address"
+		return "550 5.7.1 Invalid envelope sender address"
 	}
 	if !u.AllowsDomain(senderDomain) {
 		s.metrics.inc("submission_sender_not_permitted")
-		return "reject 550 5.7.1 Sender domain <" + senderDomain + "> is not permitted for this account"
+		return "550 5.7.1 Sender domain <" + senderDomain + "> is not permitted for this account"
 	}
 	d, ok := s.st.MatchDomain(senderDomain)
 	if !ok {
 		s.metrics.inc("submission_domain_unregistered")
-		return "reject 550 5.7.1 Sender domain <" + senderDomain + "> is not registered on this server"
+		return "550 5.7.1 Sender domain <" + senderDomain + "> is not registered on this server"
 	}
 
 	// We host no mailboxes, so mail to our own domains cannot be delivered
@@ -237,15 +250,13 @@ func (s *Server) submission(user, sender, recipient string, a map[string]string)
 	if rd := domainOf(recipient); rd != "" && s.isOwn(rd) {
 		if _, ok := s.intake[intakeLocalPart(recipient)]; !ok {
 			s.metrics.inc("submission_own_domain")
-			return "reject 550 5.1.1 <" + recipient + ">: Recipient address rejected: mailbox unavailable"
+			return "550 5.1.1 mailbox unavailable"
 		}
 	}
 
-	if s.opts.MaxRecipients > 0 {
-		if n, err := strconv.Atoi(strings.TrimSpace(a["recipient_count"])); err == nil && n >= s.opts.MaxRecipients {
-			s.metrics.inc("submission_too_many_recipients")
-			return "reject 452 4.5.3 Too many recipients in one message"
-		}
+	if s.st.Suppressed(recipient) {
+		s.metrics.inc("submission_suppressed")
+		return "550 5.1.1 address is suppressed after a previous bounce"
 	}
 
 	now := s.opts.Now()
@@ -256,7 +267,7 @@ func (s *Server) submission(user, sender, recipient string, a map[string]string)
 	if allowed, blocked := s.st.ReserveQuotas(now, keys); !allowed {
 		s.metrics.inc("submission_quota")
 		s.log.Info("daily limit reached", "kind", blocked, "user", user)
-		return "defer 450 4.7.1 Daily sending limit reached for " + blocked
+		return "450 4.7.1 Daily sending limit reached for " + blocked
 	}
 
 	s.metrics.inc("submission_accepted")

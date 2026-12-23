@@ -85,10 +85,13 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" \
   https://smtp-admin.example.com/v1/suppressions
 ```
 
-A permanent failure (status 5.x.x) adds the address to the suppression list.
-Your sending application should check that list before submitting, otherwise
-the relay will keep mailing addresses that no longer exist, and repeated hard
-bounces damage the reputation of the whole IP.
+Only a confirmed 5.1.1 "user unknown" adds the address to the suppression
+list. Other permanent failures (5.2.2 mailbox full, 5.7.1 policy rejection) and
+temporary ones (4.x.x) are recorded with their category and stay mailable,
+because they can be fixed. A suppressed address is refused at submission time
+with `550 5.1.1 ... address is suppressed after a previous bounce`, so the
+relay never mails a dead address twice and repeated hard bounces do not damage
+the reputation of the whole IP.
 
 Use a plus-addressed envelope sender such as `bounces+<id>@example.com` if you
 want to tie a bounce back to a specific message or campaign; the intake accepts

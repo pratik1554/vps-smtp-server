@@ -135,7 +135,9 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/suppressions/user
 ```
 
 Removing a suppression is the right move after the address has been fixed or
-when it was added by mistake.
+when it was added by mistake. Only a confirmed 5.1.1 "user unknown" bounce
+adds an address; a 5.2.2 mailbox-full or 5.7.1 policy rejection is recorded in
+`/v1/bounces` with `suppress: false` and leaves the address mailable.
 
 ## Backup and restore
 

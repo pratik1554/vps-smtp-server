@@ -59,15 +59,19 @@ func newTestServer(t *testing.T, userLimit, domainLimit int) (*Server, *store.St
 	}
 
 	srv := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
-		MaxRecipients: 2,
-		Hostname:      "mail.example.com",
-		Now:           func() time.Time { return testNow },
+		Hostname: "mail.example.com",
+		Now:      func() time.Time { return testNow },
 	})
 	return srv, st
 }
 
 func request(attrs map[string]string) map[string]string {
-	out := map[string]string{"request": "smtpd_recipient"}
+	// This is the request Postfix's smtpd(8) sends to check_policy_service.
+	out := map[string]string{
+		"request":        "smtpd_access_policy",
+		"protocol_state": "RCPT",
+		"protocol_name":  "ESMTP",
+	}
 	for k, v := range attrs {
 		out[k] = v
 	}
@@ -95,7 +99,7 @@ func TestDecide(t *testing.T) {
 		{
 			name:  "inbound mail for an unknown mailbox at our domain",
 			attrs: request(map[string]string{"recipient": "someone@example.com"}),
-			want:  "reject 550 5.1.1 <someone@example.com>: Recipient address rejected: mailbox unavailable",
+			want:  "550 5.1.1 mailbox unavailable",
 		},
 		{
 			name:  "inbound bounce notification",
@@ -119,7 +123,7 @@ func TestDecide(t *testing.T) {
 				"sender":        "a@example.com",
 				"recipient":     "b@elsewhere.test",
 			}),
-			want: "reject 535 5.7.8 Authentication credentials invalid",
+			want: "550 5.7.1 Submission account <nobody@example.com> is not registered or is disabled",
 		},
 		{
 			name: "submission without an envelope sender",
@@ -128,7 +132,7 @@ func TestDecide(t *testing.T) {
 				"sender":        "",
 				"recipient":     "b@elsewhere.test",
 			}),
-			want: "reject 550 5.7.1 An envelope sender is required for authenticated submission",
+			want: "550 5.7.1 An envelope sender is required for authenticated submission",
 		},
 		{
 			name: "submission from a domain the account may not use",
@@ -137,7 +141,7 @@ func TestDecide(t *testing.T) {
 				"sender":        "a@other.test",
 				"recipient":     "b@elsewhere.test",
 			}),
-			want: "reject 550 5.7.1 Sender domain <other.test> is not permitted for this account",
+			want: "550 5.7.1 Sender domain <other.test> is not permitted for this account",
 		},
 		{
 			name: "submission from an unregistered domain",
@@ -146,7 +150,7 @@ func TestDecide(t *testing.T) {
 				"sender":        "a@unknown.test",
 				"recipient":     "b@elsewhere.test",
 			}),
-			want: "reject 550 5.7.1 Sender domain <unknown.test> is not registered on this server",
+			want: "550 5.7.1 Sender domain <unknown.test> is not registered on this server",
 		},
 		{
 			name: "submission to a mailbox at our own domain",
@@ -155,7 +159,7 @@ func TestDecide(t *testing.T) {
 				"sender":        "a@example.com",
 				"recipient":     "colleague@example.com",
 			}),
-			want: "reject 550 5.1.1 <colleague@example.com>: Recipient address rejected: mailbox unavailable",
+			want: "550 5.1.1 mailbox unavailable",
 		},
 		{
 			name: "submission accepted",
@@ -179,8 +183,20 @@ func TestDecide(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := srv.decide(tc.attrs); got != tc.want {
+			got := srv.decide(tc.attrs)
+			if got != tc.want {
 				t.Errorf("decide() = %q, want %q", got, tc.want)
+			}
+			// Postfix replaces the SMTP code and enhanced status of the
+			// reject/defer action names, so a refusal must be a numeric
+			// reply for the client to see what we intend.
+			for _, name := range []string{"reject", "defer"} {
+				if strings.HasPrefix(strings.ToLower(got), name) {
+					t.Errorf("answer %q uses the %q action, which loses the reply code", got, name)
+				}
+			}
+			if strings.ContainsAny(got, "\r\n") {
+				t.Errorf("answer %q must be a single line", got)
 			}
 		})
 	}
@@ -201,11 +217,9 @@ func TestUserQuotaIsEnforced(t *testing.T) {
 		}
 	}
 	got := srv.decide(attrs)
-	if !strings.HasPrefix(got, "defer 450") {
-		t.Fatalf("third recipient: got %q, want a deferral", got)
-	}
-	if !strings.Contains(got, "sender@example.com") {
-		t.Errorf("deferral should name the account: %q", got)
+	want := "450 4.7.1 Daily sending limit reached for sender@example.com"
+	if got != want {
+		t.Fatalf("third recipient: got %q, want %q", got, want)
 	}
 }
 
@@ -225,43 +239,69 @@ func TestDomainQuotaIsEnforced(t *testing.T) {
 		}
 	}
 	got := srv.decide(attrs)
-	if !strings.HasPrefix(got, "defer 450") {
-		t.Fatalf("fourth recipient: got %q, want a deferral", got)
-	}
-	if !strings.Contains(got, "example.com") {
-		t.Errorf("deferral should name the domain: %q", got)
+	want := "450 4.7.1 Daily sending limit reached for example.com"
+	if got != want {
+		t.Fatalf("fourth recipient: got %q, want %q", got, want)
 	}
 }
 
-func TestRecipientLimit(t *testing.T) {
-	srv, _ := newTestServer(t, 0, 0)
+func TestSuppressedRecipientIsRejectedWithoutUsingQuota(t *testing.T) {
+	srv, st := newTestServer(t, 2, 10)
+	if err := st.AddSuppression(model.Suppression{
+		Email:  "Gone@Elsewhere.Test",
+		Reason: "user unknown (5.1.1)",
+		Status: "5.1.1",
+		At:     testNow,
+	}); err != nil {
+		t.Fatalf("add suppression: %v", err)
+	}
+
 	base := map[string]string{
-		"sasl_username": "any@example.com",
+		"sasl_username": "sender@example.com",
 		"sender":        "a@example.com",
-		"recipient":     "b@elsewhere.test",
+	}
+	toSuppressed := request(base)
+	toSuppressed["recipient"] = "gone@elsewhere.test"
+	want := "550 5.1.1 address is suppressed after a previous bounce"
+	for i := 0; i < 2; i++ {
+		if got := srv.decide(toSuppressed); got != want {
+			t.Fatalf("attempt %d: got %q, want %q", i, got, want)
+		}
 	}
 
-	attrs := request(base)
-	attrs["recipient_count"] = "1"
-	if got := srv.decide(attrs); got != "dunno" {
-		t.Fatalf("first recipient: got %q, want dunno", got)
+	// Rejecting a suppressed recipient must not consume quota: the account
+	// can still send its two allowed recipients.
+	allowed := request(base)
+	for i, rcpt := range []string{"one@elsewhere.test", "two@elsewhere.test"} {
+		allowed["recipient"] = rcpt
+		if got := srv.decide(allowed); got != "dunno" {
+			t.Fatalf("allowed recipient %d: got %q, want dunno", i, got)
+		}
 	}
-
-	attrs = request(base)
-	attrs["recipient_count"] = "2"
-	if got := srv.decide(attrs); !strings.HasPrefix(got, "reject 452") {
-		t.Fatalf("recipient over the limit: got %q, want a rejection", got)
+	allowed["recipient"] = "three@elsewhere.test"
+	if got := srv.decide(allowed); got != "450 4.7.1 Daily sending limit reached for sender@example.com" {
+		t.Fatalf("recipient over the quota: got %q, want a deferral", got)
+	}
+	// Another account is unaffected: the suppression list is per recipient
+	// and shared by the server, not per account.
+	other := request(map[string]string{
+		"sasl_username": "any@example.com",
+		"sender":        "x@example.com",
+		"recipient":     "one@elsewhere.test",
+	})
+	if got := srv.decide(other); got != "dunno" {
+		t.Fatalf("unrelated account: got %q, want dunno", got)
 	}
 }
 
 func TestReadRequest(t *testing.T) {
-	input := "request=smtpd_recipient\nsasl_username=a@example.com\nrecipient=b@elsewhere.test\n\n"
+	input := "request=smtpd_access_policy\nprotocol_state=RCPT\nsasl_username=a@example.com\nrecipient=b@elsewhere.test\n\n"
 	attrs, err := readRequest(bufio.NewReader(strings.NewReader(input)))
 	if err != nil {
 		t.Fatalf("readRequest: %v", err)
 	}
-	if len(attrs) != 3 {
-		t.Fatalf("got %d attributes, want 3: %v", len(attrs), attrs)
+	if len(attrs) != 4 {
+		t.Fatalf("got %d attributes, want 4: %v", len(attrs), attrs)
 	}
 	if attrs["sasl_username"] != "a@example.com" {
 		t.Errorf("sasl_username = %q", attrs["sasl_username"])
@@ -289,7 +329,7 @@ func TestServeAnswersSeveralRequestsOnOneConnection(t *testing.T) {
 
 	reader := bufio.NewReader(conn)
 	ask := func(recipient string) string {
-		if _, err := fmt.Fprintf(conn, "request=smtpd_recipient\nrecipient=%s\n\n", recipient); err != nil {
+		if _, err := fmt.Fprintf(conn, "request=smtpd_access_policy\nprotocol_state=RCPT\nrecipient=%s\n\n", recipient); err != nil {
 			t.Fatalf("write: %v", err)
 		}
 		line, err := reader.ReadString('\n')

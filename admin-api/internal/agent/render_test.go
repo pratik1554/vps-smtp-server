@@ -36,8 +36,11 @@ func TestApplyRendersFiles(t *testing.T) {
 
 	state := agentapi.State{
 		Users: []agentapi.User{
-			{Username: "b@example.com", Hash: "$2a$12$bbb"},
-			{Username: "a@example.com", Hash: "$2a$12$aaa"},
+			{Username: "b@example.com", Hash: "$2a$12$bbb", Domains: []string{"sub.example.com", "example.com", "example.com"}},
+			{Username: "a@example.com", Hash: "$2a$12$aaa", Domains: []string{"example.com"}},
+			// An account with no allowed domain stays out of from_auth.map so
+			// that Rspamd rejects its mail.
+			{Username: "c@example.com", Hash: "$2a$12$ccc"},
 		},
 		Domains: []agentapi.DomainState{{Domain: "example.com", ActiveSelector: "s202612"}},
 	}
@@ -46,7 +49,7 @@ func TestApplyRendersFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if !res.UsersChanged || !res.DomainsChanged {
+	if !res.UsersChanged || !res.FromAuthChanged || !res.DomainsChanged {
 		t.Errorf("expected changes to be reported, got %+v", res)
 	}
 
@@ -54,9 +57,18 @@ func TestApplyRendersFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read users: %v", err)
 	}
-	want := "a@example.com:{BLF-CRYPT}$2a$12$aaa\nb@example.com:{BLF-CRYPT}$2a$12$bbb\n"
+	want := "a@example.com:{BLF-CRYPT}$2a$12$aaa\nb@example.com:{BLF-CRYPT}$2a$12$bbb\nc@example.com:{BLF-CRYPT}$2a$12$ccc\n"
 	if string(users) != want {
 		t.Errorf("users file = %q, want %q", users, want)
+	}
+
+	fromAuth, err := os.ReadFile(filepath.Join(cfg.RspamdConfDir, "from_auth.map"))
+	if err != nil {
+		t.Fatalf("read from_auth.map: %v", err)
+	}
+	wantFromAuth := "a@example.com example.com\nb@example.com example.com,sub.example.com\n"
+	if string(fromAuth) != wantFromAuth {
+		t.Errorf("from_auth.map = %q, want %q", fromAuth, wantFromAuth)
 	}
 
 	relay, err := os.ReadFile(filepath.Join(cfg.PostfixDir, "relay_domains"))
@@ -138,8 +150,21 @@ func TestApplyRendersFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("third apply: %v", err)
 	}
-	if third.UsersChanged || third.DomainsChanged {
+	if third.UsersChanged || third.FromAuthChanged || third.DomainsChanged {
 		t.Errorf("the third apply reported changes: %+v", third)
+	}
+}
+
+func TestRenderFromAuthRejectsUnsafeUsername(t *testing.T) {
+	a, _ := newTestAgent(t)
+
+	_, err := a.Apply(context.Background(), agentapi.State{
+		Users: []agentapi.User{
+			{Username: "bad user@example.com", Hash: "hash", Domains: []string{"example.com"}},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected an error for a username containing whitespace")
 	}
 }
 

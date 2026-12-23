@@ -81,10 +81,24 @@ chmod 0600 /etc/vps-smtp/agent.env
 # --- render configuration ----------------------------------------------------
 # The variable list is explicit so that Postfix's own $variables survive:
 # envsubst only touches the names listed here.
+
+# Postfix's smtpd_recipient_limit enforces the per-message recipient limit on
+# the submission services (master.cf.tmpl). Validate it here so a typo stops
+# the container instead of silently disabling the limit.
+SMTP_MAX_RECIPIENTS=${SMTP_MAX_RECIPIENTS:-50}
+case "$SMTP_MAX_RECIPIENTS" in
+	''|*[!0-9]*) die "SMTP_MAX_RECIPIENTS must be a positive integer" ;;
+esac
+if [ "$SMTP_MAX_RECIPIENTS" -le 0 ]; then
+	die "SMTP_MAX_RECIPIENTS must be a positive integer"
+fi
+export SMTP_MAX_RECIPIENTS
+
 # shellcheck disable=SC2016 # the names are literal: envsubst expands them
-VARS='${SMTP_HOSTNAME} ${PRIMARY_DOMAIN} ${POSTFIX_INET_PROTOCOLS} ${MESSAGE_SIZE_LIMIT} ${SMTP_DEST_CONCURRENCY} ${SMTP_DEST_RATE_DELAY}'
+VARS='${SMTP_HOSTNAME} ${PRIMARY_DOMAIN} ${POSTFIX_INET_PROTOCOLS} ${MESSAGE_SIZE_LIMIT} ${SMTP_DEST_CONCURRENCY} ${SMTP_DEST_RATE_DELAY} ${SMTP_MAX_RECIPIENTS}'
 envsubst "$VARS" <"$CONFIG_DIR/postfix/main.cf.tmpl" >"$POSTFIX_DIR/main.cf"
-install -m 0644 "$CONFIG_DIR/postfix/master.cf" "$POSTFIX_DIR/master.cf"
+envsubst "$VARS" <"$CONFIG_DIR/postfix/master.cf.tmpl" >"$POSTFIX_DIR/master.cf"
+chmod 0644 "$POSTFIX_DIR/main.cf" "$POSTFIX_DIR/master.cf"
 install -m 0644 "$CONFIG_DIR/dovecot/dovecot.conf" "$DOVECOT_DIR/dovecot.conf"
 
 if [ "$TEST_MODE" = "true" ]; then

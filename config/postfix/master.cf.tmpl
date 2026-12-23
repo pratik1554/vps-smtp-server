@@ -6,6 +6,10 @@
 # SASL socket paths identical for all daemons.
 #
 # Ports are given as numbers so the container does not depend on /etc/services.
+#
+# ${SMTP_MAX_RECIPIENTS} is substituted at container start by mail/entrypoint.sh.
+# The submission services enforce the per-message recipient limit natively in
+# Postfix; the policy service no longer has to count recipients.
 # =============================================================================
 
 # service     type        private unpriv chroot wakeup maxproc command + args
@@ -18,8 +22,9 @@
     -o smtpd_sasl_auth_enable=yes
     -o smtpd_milters=inet:127.0.0.1:11332
     -o smtpd_helo_restrictions=reject_invalid_helo_hostname,reject_non_fqdn_helo_hostname,permit
-    -o smtpd_sender_restrictions=reject_non_fqdn_sender,reject_unknown_sender_domain,permit
+    -o smtpd_sender_restrictions=reject_non_fqdn_sender,permit
     -o smtpd_recipient_restrictions=reject_non_fqdn_recipient,reject_unknown_recipient_domain,permit
+    -o smtpd_recipient_limit=${SMTP_MAX_RECIPIENTS}
     -o smtpd_client_connection_count_limit=10
 
 465           inet        n       -      n      -      -       smtpd
@@ -29,8 +34,9 @@
     -o smtpd_sasl_auth_enable=yes
     -o smtpd_milters=inet:127.0.0.1:11332
     -o smtpd_helo_restrictions=reject_invalid_helo_hostname,reject_non_fqdn_helo_hostname,permit
-    -o smtpd_sender_restrictions=reject_non_fqdn_sender,reject_unknown_sender_domain,permit
+    -o smtpd_sender_restrictions=reject_non_fqdn_sender,permit
     -o smtpd_recipient_restrictions=reject_non_fqdn_recipient,reject_unknown_recipient_domain,permit
+    -o smtpd_recipient_limit=${SMTP_MAX_RECIPIENTS}
     -o smtpd_client_connection_count_limit=10
 
 pickup        unix        n       -      n      60     1       pickup

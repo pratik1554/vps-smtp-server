@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
 )
 
 func newTestAgent(t *testing.T) (*Agent, Config) {

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
 )
 
 var testNow = time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)

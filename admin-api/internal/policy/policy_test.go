@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/store"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 )
 
 var testNow = time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)

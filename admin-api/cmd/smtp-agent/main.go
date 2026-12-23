@@ -22,8 +22,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agent"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/config"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agent"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/config"
 )
 
 // Exit statuses understood by Postfix's pipe(8) transport.
@@ -110,32 +110,57 @@ func serve() error {
 	return nil
 }
 
+// pipeConfig loads the configuration for a pipe transport invocation. Postfix
+// runs pipe commands with a minimal environment, so the values are also read
+// from the file the entrypoint writes (see config.EnvFile).
+func pipeConfig() (agent.Config, error) {
+	if err := config.LoadEnvFile(config.EnvFile); err != nil {
+		return agent.Config{}, err
+	}
+	return config.LoadAgent()
+}
+
+// envelopeArgs accepts either the two arguments Postfix supplies or a single
+// recipient when an empty envelope sender collapsed in argv expansion.
+func envelopeArgs(args []string) (sender, recipient string, ok bool) {
+	switch len(args) {
+	case 2:
+		return args[0], args[1], true
+	case 1:
+		return "", args[0], true
+	default:
+		return "", "", false
+	}
+}
+
 func deliver(args []string) int {
-	if len(args) != 2 {
+	sender, recipient, ok := envelopeArgs(args)
+	if !ok {
 		fmt.Fprintln(os.Stderr, "usage: smtp-agent deliver <sender> <recipient>")
 		return exitTempFail
 	}
-	cfg, err := config.LoadAgent()
+	cfg, err := pipeConfig()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitTempFail
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	return agent.Deliver(ctx, cfg, args[0], args[1], os.Stdin)
+	return agent.Deliver(ctx, cfg, sender, recipient, os.Stdin)
 }
 
 func sink(args []string) int {
-	if len(args) != 2 {
+	sender, recipient, ok := envelopeArgs(args)
+	if !ok {
 		fmt.Fprintln(os.Stderr, "usage: smtp-agent sink <sender> <recipient>")
 		return exitTempFail
 	}
-	cfg, err := config.LoadAgent()
+	cfg, err := pipeConfig()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitTempFail
 	}
-	return agent.Sink(cfg, args[0], args[1], os.Stdin)
+	return agent.Sink(cfg, sender, recipient, os.Stdin)
 }
 
 func selfsign(args []string) error {

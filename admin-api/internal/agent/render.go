@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/dkim"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/fsutil"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/validate"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/dkim"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/fsutil"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/validate"
 )
 
 func writeFile(path string, data []byte, perm os.FileMode) error {

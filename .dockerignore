@@ -1,0 +1,12 @@
+# Build contexts are the repository root. Secrets and runtime data must never
+# be sent to the Docker daemon, even though no Dockerfile copies them.
+.git
+.env
+data
+backups
+logs
+**/__pycache__
+*.pyc
+admin-api/bin
+admin-api/smtp-admin
+admin-api/smtp-agent

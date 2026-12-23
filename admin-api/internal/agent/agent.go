@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/httpx"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
 )
 
 // Config is the agent's runtime configuration.

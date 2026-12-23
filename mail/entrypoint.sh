@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # =============================================================================
 # Mail container entrypoint.
 #
@@ -34,9 +35,35 @@ export POSTFIX_INET_PROTOCOLS
 
 mkdir -p "$LOG_DIR" "$TLS_DIR" "$AGENT_STATE_DIR" "$DKIM_DIR" "$SINK_DIR"
 
+# The queue directory is a volume, so the subdirectories the package creates
+# at install time are missing on a fresh host. Create them explicitly;
+# postfix check below repairs their ownership.
+for queue_dir in active bounce corrupt defer deferred hold incoming maildrop private public saved trace; do
+	mkdir -p "/var/spool/postfix/$queue_dir"
+done
+mkdir -p /var/lib/postfix
+
+# --- pipe transport environment ----------------------------------------------
+# Postfix runs pipe commands with a minimal environment. export_environment in
+# main.cf carries these variables, and this file is the fallback the agent
+# reads when they are missing. Only the pipe transports (running as nobody)
+# need it, so it is owned by nobody and readable only by its owner.
+mkdir -p /etc/vps-smtp
+{
+	printf 'AGENT_TOKEN=%s\n' "$AGENT_TOKEN"
+	printf 'INTERNAL_TOKEN=%s\n' "$INTERNAL_TOKEN"
+	printf 'SMTP_HOSTNAME=%s\n' "$SMTP_HOSTNAME"
+	printf 'ADMIN_API_URL=%s\n' "${ADMIN_API_URL:-http://127.0.0.1:8080}"
+	printf 'SINK_DIR=%s\n' "$SINK_DIR"
+	printf 'SMTP_TEST_MODE=%s\n' "$TEST_MODE"
+} >/etc/vps-smtp/agent.env
+chown nobody:nogroup /etc/vps-smtp/agent.env
+chmod 0600 /etc/vps-smtp/agent.env
+
 # --- render configuration ----------------------------------------------------
 # The variable list is explicit so that Postfix's own $variables survive:
 # envsubst only touches the names listed here.
+# shellcheck disable=SC2016 # the names are literal: envsubst expands them
 VARS='${SMTP_HOSTNAME} ${PRIMARY_DOMAIN} ${POSTFIX_INET_PROTOCOLS} ${MESSAGE_SIZE_LIMIT} ${SMTP_DEST_CONCURRENCY} ${SMTP_DEST_RATE_DELAY}'
 envsubst "$VARS" <"$CONFIG_DIR/postfix/main.cf.tmpl" >"$POSTFIX_DIR/main.cf"
 install -m 0644 "$CONFIG_DIR/postfix/master.cf" "$POSTFIX_DIR/master.cf"
@@ -81,7 +108,9 @@ if ! rspamadm configtest >/dev/null 2>&1; then
 fi
 
 # The queue lives on a volume, so permissions and missing directories are fixed
-# up on every start.
+# up on every start: check creates anything still missing, set-permissions then
+# repairs ownership of the whole tree.
+postfix check || log "postfix check reported problems"
 postfix set-permissions >/dev/null 2>&1 || log "postfix set-permissions reported problems"
 postfix check || log "postfix check reported problems"
 

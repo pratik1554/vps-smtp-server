@@ -117,6 +117,10 @@ rotating passwords and DKIM keys, reading the queue, and interpreting bounces.
 ## Testing
 
 ```bash
+# the admin API runs as uid 10001 and needs to own its state directory
+mkdir -p /var/lib/vps-smtp/admin
+sudo chown 10001:10001 /var/lib/vps-smtp/admin
+
 SMTP_TEST_MODE=true docker compose up -d --build
 ADMIN_TOKEN=$(sed -n 's/^ADMIN_TOKEN=//p' .env) \
 SINK_DIR=/var/log/vps-smtp/sink \

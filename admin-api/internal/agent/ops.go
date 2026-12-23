@@ -10,7 +10,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
 )
 
 // queueIDRE matches the queue identifiers Postfix generates. Validating them

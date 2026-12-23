@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/bounce"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/dmarc"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/httpx"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/mimeutil"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/store"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/bounce"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/dmarc"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/mimeutil"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 )
 
 // maxInboundBytes matches the limit the mail agent enforces before it forwards

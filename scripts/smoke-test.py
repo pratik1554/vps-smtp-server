@@ -3,6 +3,7 @@
 
 Start the stack in test mode first, then run this on the same host:
 
+    mkdir -p /var/lib/vps-smtp/admin && sudo chown 10001:10001 /var/lib/vps-smtp/admin
     SMTP_TEST_MODE=true docker compose up -d --build
     python3 scripts/smoke-test.py
 

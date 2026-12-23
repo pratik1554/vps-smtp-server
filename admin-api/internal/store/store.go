@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/fsutil"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/fsutil"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
 )
 
 const (

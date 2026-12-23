@@ -43,6 +43,12 @@ policy service and the API listen on loopback only.
 agent runs inside the mail container and performs the Postfix operations
 itself, so nothing outside that container can run commands as the MTA.
 
+**Pipe transport credentials.** Postfix runs pipe commands with a minimal
+environment, so the intake transports get the agent and internal tokens through
+`export_environment`, with a fallback file at `/etc/vps-smtp/agent.env` owned by
+`nobody` with mode 0600 (the transports run as `nobody`). Only the delivery
+agent needs these values, and only inside the mail container.
+
 **Least privilege.** The admin API runs as an unprivileged user with all
 capabilities dropped and `no-new-privileges`. The mail container runs as root
 because Postfix and Dovecot require it.

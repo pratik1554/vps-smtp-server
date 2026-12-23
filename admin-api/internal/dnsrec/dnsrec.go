@@ -8,8 +8,8 @@ import (
 	"net"
 	"strings"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/dkim"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/dkim"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
 )
 
 // Record is one DNS record to publish.

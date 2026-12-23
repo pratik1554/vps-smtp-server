@@ -9,7 +9,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/mimeutil"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/mimeutil"
 )
 
 // Failure is one recipient of a delivery status notification.

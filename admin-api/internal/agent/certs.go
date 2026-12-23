@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/fsutil"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/fsutil"
 )
 
 // CertWatch keeps the certificate Postfix serves in sync with the one Caddy

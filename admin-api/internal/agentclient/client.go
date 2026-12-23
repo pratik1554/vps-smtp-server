@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
 )
 
 // Client talks to the agent over loopback.

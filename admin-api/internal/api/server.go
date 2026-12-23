@@ -17,13 +17,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentclient"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/httpx"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/policy"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/store"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/validate"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentclient"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/policy"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/validate"
 )
 
 // Config is the API's static configuration.

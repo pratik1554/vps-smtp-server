@@ -103,6 +103,15 @@ smtpd_sasl_security_options = noanonymous
 smtpd_sasl_local_domain =
 smtpd_sasl_authenticated_header = no
 
+# --- pipe transports --------------------------------------------------------
+# Postfix runs pipe(8) commands with a minimal environment. These variables
+# are exported so that smtp-agent deliver/sink can reach the admin API. The
+# same values are also written to /etc/vps-smtp/agent.env by the entrypoint,
+# which the agent reads as a fallback.
+export_environment =
+    TZ, MAIL_CONFIG,
+    AGENT_TOKEN, INTERNAL_TOKEN, SMTP_HOSTNAME, ADMIN_API_URL, SINK_DIR, SMTP_TEST_MODE
+
 # --- milters ----------------------------------------------------------------
 # Rspamd signs DKIM. The milter is attached to the submission services only
 # (see master.cf), so inbound bounce notifications are never signed and never

@@ -5,10 +5,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agentapi"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/httpx"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/store"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 )
 
 // The queue and log endpoints are thin proxies onto the mail agent, which is

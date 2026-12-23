@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/dnsrec"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/httpx"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/store"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/validate"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/dnsrec"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/validate"
 )
 
 type domainRequest struct {

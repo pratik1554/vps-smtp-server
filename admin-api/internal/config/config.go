@@ -4,15 +4,60 @@
 package config
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/your-org/vps-smtp-server/admin-api/internal/agent"
-	"github.com/your-org/vps-smtp-server/admin-api/internal/model"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agent"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
 )
+
+// EnvFile is the file the mail container's entrypoint writes for the
+// Postfix pipe transports. Postfix runs pipe commands with a minimal
+// environment, so deliver and sink cannot rely on the container environment
+// reaching them; they read their configuration from this file instead.
+const EnvFile = "/etc/vps-smtp/agent.env"
+
+// LoadEnvFile sets any unset environment variables from a KEY=value file.
+// A missing file is not an error: the caller may already have a complete
+// process environment, which is the case when running outside Postfix.
+func LoadEnvFile(path string) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if _, alreadySet := os.LookupEnv(key); alreadySet {
+			continue
+		}
+		if err := os.Setenv(key, value); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
 
 func envString(name, def string) string {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {

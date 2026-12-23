@@ -1,4 +1,4 @@
-module github.com/your-org/vps-smtp-server/admin-api
+module github.com/pratik1554/vps-smtp-server/admin-api
 
 go 1.24
 

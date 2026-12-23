@@ -43,6 +43,19 @@ for queue_dir in active bounce corrupt defer deferred hold incoming maildrop pri
 done
 mkdir -p /var/lib/postfix
 
+# rsyslog drops privileges to the syslog user after startup. Without this it
+# cannot create mail.log inside the bind-mounted log directory, exits, and the
+# supervisor stops the whole container.
+if id syslog >/dev/null 2>&1; then
+	log_owner=syslog
+else
+	log_owner=root
+fi
+touch "$LOG_DIR/mail.log"
+chown "$log_owner:adm" "$LOG_DIR" "$LOG_DIR/mail.log" || true
+chmod 0775 "$LOG_DIR" || true
+chmod 0660 "$LOG_DIR/mail.log" || true
+
 # --- pipe transport environment ----------------------------------------------
 # Postfix runs pipe commands with a minimal environment. export_environment in
 # main.cf carries these variables, and this file is the fallback the agent
@@ -111,7 +124,23 @@ fi
 # up on every start: check creates anything still missing, set-permissions then
 # repairs ownership of the whole tree.
 postfix check || log "postfix check reported problems"
-postfix set-permissions >/dev/null 2>&1 || log "postfix set-permissions reported problems"
+if ! set_permissions_out=$(postfix set-permissions 2>&1); then
+	log "postfix set-permissions reported problems: $set_permissions_out"
+fi
+
+# set-permissions is not always able to repair a fresh volume (it reports
+# problems and leaves the directories root-owned, which stops the postfix-owned
+# daemons from using the queue), so state the ownership explicitly. The modes
+# match postfix-files: queue directories are 0730, maildrop is setgid postdrop
+# so that postdrop(1) can write dropped mail into it.
+for queue_dir in active bounce corrupt defer deferred hold incoming private saved trace; do
+	chown -R postfix:postfix "/var/spool/postfix/$queue_dir" || true
+	chmod 0730 "/var/spool/postfix/$queue_dir" || true
+done
+chown postfix:postdrop /var/spool/postfix/public /var/spool/postfix/maildrop || true
+chmod 2755 /var/spool/postfix/public || true
+chmod 2730 /var/spool/postfix/maildrop || true
+
 postfix check || log "postfix check reported problems"
 
 # --- supervise ---------------------------------------------------------------

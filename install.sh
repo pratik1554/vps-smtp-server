@@ -231,6 +231,12 @@ DATA_DIR=/var/lib/vps-smtp
 LOG_DIR=/var/log/vps-smtp
 mkdir -p "$DATA_DIR"/{mail,admin,dkim,queue,caddy,caddy-config} "$LOG_DIR"
 touch "$LOG_DIR/mail.log"
+# rsyslog inside the mail container writes this file as the syslog user.
+if id syslog >/dev/null 2>&1; then
+	chown syslog:adm "$LOG_DIR" "$LOG_DIR/mail.log" || true
+	chmod 0775 "$LOG_DIR" || true
+	chmod 0660 "$LOG_DIR/mail.log" || true
+fi
 # The admin API runs as uid 10001 inside its container.
 chown -R 10001:10001 "$DATA_DIR/admin"
 

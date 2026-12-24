@@ -259,7 +259,12 @@ def deliver(username: str, password: str, sender: str, recipient: str,
         reply = smtp.rcpt(recipient)
         if reply[0] not in (250, 251):
             return "rcpt", reply
-        return "data", smtp.data(message)
+        try:
+            return "data", smtp.data(message)
+        except smtplib.SMTPDataError as exc:
+            # A refusal that arrives before the 354 continuation still belongs
+            # to the DATA stage.
+            return "data", (exc.smtp_code, exc.smtp_error)
 
 
 def deliver_until_accepted(username: str, password: str, sender: str,
@@ -272,12 +277,10 @@ def deliver_until_accepted(username: str, password: str, sender: str,
     returned to the caller for an exact assertion.
     """
     deadline = time.time() + timeout
-    last = None
     while True:
         stage, reply = deliver(username, password, sender, recipient, message)
         if reply[0] in (250, 251):
             return stage, reply
-        last = (stage, reply)
         if "not authorized" not in reply_text(reply) or time.time() >= deadline:
             return stage, reply
         time.sleep(1)

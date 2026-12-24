@@ -109,4 +109,5 @@ than the admin token and is not meant for direct use.
 | `401` | Missing or wrong bearer token |
 | `404` | No such account, domain or suppression |
 | `409` | The record already exists, or the state does not allow the operation |
+| `429` | Rate limit exceeded for this client IP (see `API_RATE_LIMIT_PER_MINUTE`); honour `Retry-After` |
 | `502` | The mail agent is unreachable; the change was stored and will be retried |

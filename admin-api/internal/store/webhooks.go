@@ -282,7 +282,9 @@ func (s *Store) FanoutWebhookEvent(evt model.WebhookEvent) (int, error) {
 	}
 	rows.Close()
 
-	now := time.Now().UTC()
+	// Use the event timestamp so the outbox is scheduled consistently with
+	// the clock that produced the event (and deterministically in tests).
+	now := evt.CreatedAt.UTC()
 	queued := 0
 	for _, ep := range targets {
 		if !model.WebhookMatches(ep.Events, evt.Type) {

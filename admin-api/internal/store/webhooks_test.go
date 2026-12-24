@@ -93,6 +93,9 @@ func TestWebhookFanoutMatchesSubscriptionsAndEnabledState(t *testing.T) {
 		d.Status != model.WebhookStatusPending || d.Attempts != 0 || len(d.Payload) != 0 {
 		t.Errorf("unexpected delivery = %+v", d)
 	}
+	if !d.CreatedAt.Equal(evt.CreatedAt) || !d.NextAttemptAt.Equal(evt.CreatedAt) {
+		t.Errorf("delivery was not scheduled from the event timestamp: %+v", d)
+	}
 	if d.WebhookName != "messages" || d.WebhookURL != "https://hooks.example.com/m" {
 		t.Errorf("delivery endpoint details = %+v", d)
 	}

@@ -52,13 +52,14 @@ func run() error {
 		Hostname: cfg.SMTPHostname,
 	})
 	srv := api.New(api.Config{
-		AdminToken:     cfg.AdminToken,
-		InternalToken:  cfg.InternalToken,
-		SMTPHostname:   cfg.SMTPHostname,
-		PrimaryDomain:  cfg.PrimaryDomain,
-		PublicIP:       cfg.PublicIP,
-		SelectorPrefix: cfg.SelectorPrefix,
-		DefaultQuota:   cfg.DefaultQuota,
+		AdminToken:         cfg.AdminToken,
+		InternalToken:      cfg.InternalToken,
+		SMTPHostname:       cfg.SMTPHostname,
+		PrimaryDomain:      cfg.PrimaryDomain,
+		PublicIP:           cfg.PublicIP,
+		SelectorPrefix:     cfg.SelectorPrefix,
+		DefaultQuota:       cfg.DefaultQuota,
+		RateLimitPerMinute: cfg.RateLimitPerMinute,
 	}, st, ag, pol.Metrics(), logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -90,7 +91,7 @@ func run() error {
 		}
 		errCh <- nil
 	}()
-	go reconcileLoop(ctx, srv, st, logger)
+	go reconcileLoop(ctx, srv, st, logger, cfg.RetentionDays)
 
 	logger.Info("smtp-admin started",
 		"api", cfg.APIListen, "policy", cfg.PolicyListen, "state", cfg.StateDir)
@@ -116,16 +117,28 @@ func run() error {
 }
 
 // reconcileLoop keeps the mail container in step with the stored state. It also
-// repairs anything that was missed while the agent was restarting, and persists
-// the daily send counters so that a restart does not reset a quota.
-func reconcileLoop(ctx context.Context, srv *api.Server, st *store.Store, logger *slog.Logger) {
+// repairs anything that was missed while the agent was restarting, persists
+// the daily send counters so that a restart does not reset a quota, and prunes
+// intake records past the retention period.
+func reconcileLoop(ctx context.Context, srv *api.Server, st *store.Store, logger *slog.Logger, retentionDays int) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	lastPrune := time.Time{}
 	for {
 		if err := srv.Reconcile(ctx); err != nil {
 			logger.Warn("cannot push state to the mail agent", "err", err)
 		}
 		st.PruneCounters(time.Now(), 7)
+		if retentionDays > 0 && time.Since(lastPrune) > time.Hour {
+			lastPrune = time.Now()
+			removed, err := st.PruneRecords(time.Now(), retentionDays)
+			switch {
+			case err != nil:
+				logger.Warn("cannot prune old intake records", "err", err)
+			case removed > 0:
+				logger.Info("pruned expired intake records", "removed", removed, "retention_days", retentionDays)
+			}
+		}
 		if err := st.Flush(); err != nil {
 			logger.Warn("cannot persist send counters", "err", err)
 		}

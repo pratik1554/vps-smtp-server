@@ -107,7 +107,10 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			if err := s.st.AddBounce(b, raw); err != nil {
+			// The raw message is stored once, with the uniform inbound
+			// record below; the bounce directory keeps metadata only, so a
+			// large report is not written to disk twice.
+			if err := s.st.AddBounce(b, nil); err != nil {
 				httpx.WriteError(w, http.StatusInternalServerError, err.Error())
 				return
 			}

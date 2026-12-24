@@ -146,8 +146,18 @@ sudo ./scripts/backup.sh
 sudo ./scripts/restore.sh /var/backups/vps-smtp/vps-smtp-<timestamp>.tar.gz
 ```
 
-The archive contains `.env`, so it holds the admin and agent tokens. Store it
-somewhere only root can read.
+The backup is written atomically with a `.sha256` checksum beside it, which
+restore verifies before touching anything. The archive contains `.env`, so it
+holds the admin and agent tokens. Store it somewhere only root can read, or
+encrypt it:
+
+```bash
+sudo BACKUP_PASSPHRASE='<long passphrase>' ./scripts/backup.sh
+sudo BACKUP_PASSPHRASE='<same passphrase>' ./scripts/restore.sh /var/backups/vps-smtp/vps-smtp-<timestamp>.tar.gz.enc
+```
+
+Restore stops the stack first and refuses to continue if it cannot, then
+places the state under the `DATA_DIR` recorded in the archived `.env`.
 
 ## Upgrade
 

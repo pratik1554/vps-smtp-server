@@ -107,7 +107,10 @@ install -m 0644 "$CONFIG_DIR/dovecot/dovecot.conf" "$DOVECOT_DIR/dovecot.conf"
 
 if [ "$TEST_MODE" = "true" ]; then
 	log "test mode: all outbound mail is routed to the sink transport"
-	printf '\n# --- SMTP_TEST_MODE ---\ndefault_transport = testsink:\n' >>"$POSTFIX_DIR/main.cf"
+	# Both transports are needed: relayed mail (the normal case here) goes
+	# through relay_transport, not default_transport, so setting only the
+	# latter would let test mail attempt real delivery.
+	printf '\n# --- SMTP_TEST_MODE ---\ndefault_transport = testsink:\nrelay_transport = testsink:\n' >>"$POSTFIX_DIR/main.cf"
 	# The sink transport runs as nobody, so it needs to be able to write here.
 	chmod 0777 "$SINK_DIR"
 fi

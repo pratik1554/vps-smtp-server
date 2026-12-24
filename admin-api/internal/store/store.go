@@ -387,6 +387,109 @@ func (s *Store) PruneCounters(now time.Time, keepDays int) {
 	}
 }
 
+// recordDirs are the directories holding one file per intake record.
+var recordDirs = []string{"bounces", "dmarc", "inbound"}
+
+// idTimeLayout matches the timestamp prefix NewID puts at the front of every
+// record identifier, so a record's age can be read from its file name.
+const idTimeLayout = "20060102T150405Z"
+
+// PruneRecords deletes intake records older than keepDays and drops audit
+// lines older than that too. A non-positive keepDays disables pruning.
+// Record files are deleted together with their raw companions (.eml/.xml).
+// It returns how many records were removed.
+func (s *Store) PruneRecords(now time.Time, keepDays int) (int, error) {
+	if keepDays <= 0 {
+		return 0, nil
+	}
+	cutoff := now.UTC().AddDate(0, 0, -keepDays)
+	removed := 0
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, dir := range recordDirs {
+		root := filepath.Join(s.dir, dir)
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return removed, err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			ts, ok := recordTime(name)
+			if !ok || !ts.Before(cutoff) {
+				continue
+			}
+			base := strings.TrimSuffix(name, ".json")
+			for _, sibling := range []string{name, base + ".eml", base + ".xml"} {
+				if err := os.Remove(filepath.Join(root, sibling)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return removed, err
+				}
+			}
+			removed++
+		}
+	}
+
+	if err := s.pruneAuditLocked(cutoff); err != nil {
+		return removed, err
+	}
+	return removed, nil
+}
+
+// recordTime extracts the timestamp NewID embedded in a record file name.
+func recordTime(fileName string) (time.Time, bool) {
+	if len(fileName) < len(idTimeLayout) {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse(idTimeLayout, fileName[:len(idTimeLayout)])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return ts, true
+}
+
+// pruneAuditLocked rewrites audit.jsonl without lines older than cutoff. The
+// caller must hold the mutex.
+func (s *Store) pruneAuditLocked(cutoff time.Time) error {
+	path := filepath.Join(s.dir, "audit.jsonl")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var keep []string
+	dropped := false
+	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry struct {
+			At time.Time `json:"at"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err == nil && !entry.At.IsZero() && entry.At.Before(cutoff) {
+			dropped = true
+			continue
+		}
+		keep = append(keep, line)
+	}
+	if !dropped {
+		return nil
+	}
+	out := ""
+	if len(keep) > 0 {
+		out = strings.Join(keep, "\n") + "\n"
+	}
+	return fsutil.WriteFileAtomic(path, []byte(out), 0o600)
+}
+
 // --- inbound mail -----------------------------------------------------------
 
 // NewID returns an identifier that sorts chronologically, so listing files by

@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -35,6 +36,9 @@ type Config struct {
 	PublicIP       string
 	SelectorPrefix string
 	DefaultQuota   model.Quota
+	// RateLimitPerMinute caps requests per client IP per minute. Zero
+	// disables the limiter.
+	RateLimitPerMinute int
 }
 
 // syncStatus is the outcome of the last reconciliation with the mail agent.
@@ -53,6 +57,7 @@ type Server struct {
 	ag      *agentclient.Client
 	metrics *policy.Metrics
 	log     *slog.Logger
+	limiter *rateLimiter
 
 	reconcileMu sync.Mutex
 	syncMu      sync.Mutex
@@ -61,7 +66,11 @@ type Server struct {
 
 // New builds the API server.
 func New(cfg Config, st *store.Store, ag *agentclient.Client, metrics *policy.Metrics, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, st: st, ag: ag, metrics: metrics, log: log}
+	s := &Server{cfg: cfg, st: st, ag: ag, metrics: metrics, log: log}
+	if cfg.RateLimitPerMinute > 0 {
+		s.limiter = newRateLimiter(cfg.RateLimitPerMinute)
+	}
+	return s
 }
 
 // Handler returns the HTTP handler. Everything except the liveness probe
@@ -104,6 +113,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/sync", s.auth(s.handleSync))
 	mux.HandleFunc("POST /internal/v1/inbound", s.handleInbound)
 
+	if s.limiter != nil {
+		return s.limiter.wrap(mux)
+	}
 	return mux
 }
 
@@ -115,6 +127,90 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// --- per-IP rate limiting ---------------------------------------------------
+//
+// The admin API is token-authenticated, but a stolen or guessed token should
+// not be able to hammer it, and an unauthenticated flood should not be free
+// either. The limiter is a fixed window per client IP. The intake endpoint is
+// exempt: it is called by the mail agent for every bounce, and deferring mail
+// because the limiter said no would lose bounces.
+
+type rateLimiter struct {
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	hits   map[string]*rateWindow
+}
+
+type rateWindow struct {
+	start time.Time
+	count int
+}
+
+func newRateLimiter(perMinute int) *rateLimiter {
+	return &rateLimiter{limit: perMinute, window: time.Minute, hits: map[string]*rateWindow{}}
+}
+
+func (l *rateLimiter) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/internal/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if retryAfter, ok := l.allow(clientIP(r)); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+			httpx.WriteError(w, http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// allow records one request for ip and reports whether it is within the
+// limit. When it is not, it returns how long the caller should wait.
+func (l *rateLimiter) allow(ip string) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	// Bound the map: a flood from many addresses must not grow it without
+	// limit. Expired windows are dropped on the way through.
+	if len(l.hits) > 10000 {
+		for k, win := range l.hits {
+			if now.Sub(win.start) >= l.window {
+				delete(l.hits, k)
+			}
+		}
+	}
+
+	win, ok := l.hits[ip]
+	if !ok || now.Sub(win.start) >= l.window {
+		l.hits[ip] = &rateWindow{start: now, count: 1}
+		return 0, true
+	}
+	if win.count >= l.limit {
+		return l.window - now.Sub(win.start), false
+	}
+	win.count++
+	return 0, true
+}
+
+// clientIP returns the client address for rate limiting. Behind Caddy the
+// peer is always loopback, so the first X-Forwarded-For hop is the real
+// client; without a proxy the connection address is used.
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
+			return strings.TrimSpace(first)
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // --- reconciliation ---------------------------------------------------------

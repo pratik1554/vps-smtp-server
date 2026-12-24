@@ -152,7 +152,9 @@ Useful variables: `SMOKE_DOMAIN`, `SMOKE_SECOND_DOMAIN`, `SMOKE_RECIPIENT_DOMAIN
 - Only a confirmed 5.1.1 "user unknown" bounce suppresses an address. Other
   permanent failures (mailbox full, policy rejection) are recorded and stay
   mailable, because they can be fixed.
-- DMARC reports that arrive as zip archives are stored but not parsed.
+- Intake mail is stored unfiltered and pruned after `RETENTION_DAYS` (30 by
+  default); the admin API is rate limited per client IP
+  (`API_RATE_LIMIT_PER_MINUTE`, 300 by default).
 - There is no inbound spam filtering and no mailbox hosting. This is a relay.
 - IPv6 is off by default; enable it only with a matching IPv6 PTR record.
 

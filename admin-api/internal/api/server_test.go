@@ -1,6 +1,10 @@
 package api
 
 import (
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -8,6 +12,55 @@ import (
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 )
+
+func TestRateLimitReturns429(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	s := New(Config{AdminToken: "secret", RateLimitPerMinute: 2}, st, nil, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := s.Handler()
+
+	call := func(path string) int {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer secret")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if got := call("/v1/users"); got != http.StatusOK {
+		t.Fatalf("first request = %d, want 200", got)
+	}
+	if got := call("/v1/users"); got != http.StatusOK {
+		t.Fatalf("second request = %d, want 200", got)
+	}
+	if got := call("/v1/users"); got != http.StatusTooManyRequests {
+		t.Fatalf("third request = %d, want 429", got)
+	}
+
+	// The intake endpoint is exempt: the mail agent must be able to deliver
+	// bounces even when an administrator is being rate limited.
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/inbound", strings.NewReader(""))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code == http.StatusTooManyRequests {
+		t.Errorf("intake endpoint was rate limited (%d), want it exempt", rec.Code)
+	}
+}
+
+func TestRateLimitDisabledByZero(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	s := New(Config{AdminToken: "secret"}, st, nil, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if s.limiter != nil {
+		t.Error("a zero limit must disable the limiter")
+	}
+}
 
 func TestDesiredStateResolvesAllowedDomains(t *testing.T) {
 	st, err := store.Open(t.TempDir())

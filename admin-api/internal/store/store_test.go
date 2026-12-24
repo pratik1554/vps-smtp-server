@@ -1,6 +1,9 @@
 package store
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -174,6 +177,67 @@ func TestBounceRoundTrip(t *testing.T) {
 	}
 	if st.Stats().Bounces != 1 {
 		t.Errorf("stats report %d bounces, want 1", st.Stats().Bounces)
+	}
+}
+
+func TestPruneRecords(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	oldID := testNow.AddDate(0, 0, -40).UTC().Format(idTimeLayout) + "-deadbeef"
+	newID := testNow.AddDate(0, 0, -1).UTC().Format(idTimeLayout) + "-cafebabe"
+
+	if err := st.AddBounce(model.Bounce{ID: oldID, ReceivedAt: testNow.AddDate(0, 0, -40)}, []byte("old raw")); err != nil {
+		t.Fatalf("add old bounce: %v", err)
+	}
+	if err := st.AddBounce(model.Bounce{ID: newID, ReceivedAt: testNow.AddDate(0, 0, -1)}, []byte("new raw")); err != nil {
+		t.Fatalf("add new bounce: %v", err)
+	}
+	if err := st.AddInbound(model.InboundMessage{ID: oldID, ReceivedAt: testNow.AddDate(0, 0, -40)}, []byte("old inbound")); err != nil {
+		t.Fatalf("add old inbound: %v", err)
+	}
+
+	auditOld := `{"at":"` + testNow.AddDate(0, 0, -40).UTC().Format(time.RFC3339) + `","action":"old"}`
+	auditNew := `{"at":"` + testNow.AddDate(0, 0, -1).UTC().Format(time.RFC3339) + `","action":"new"}`
+	if err := os.WriteFile(filepath.Join(dir, "audit.jsonl"), []byte(auditOld+"\n"+auditNew+"\n"), 0o600); err != nil {
+		t.Fatalf("write audit: %v", err)
+	}
+
+	removed, err := st.PruneRecords(testNow, 30)
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if removed != 2 {
+		t.Errorf("removed %d records, want 2 (old bounce and old inbound)", removed)
+	}
+	if got := st.Bounces(10); len(got) != 1 || got[0].ID != newID {
+		t.Errorf("bounces after pruning = %+v, want only the new one", got)
+	}
+	if got := st.Inbound(10); len(got) != 0 {
+		t.Errorf("inbound after pruning = %+v, want none", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bounces", oldID+".eml")); !os.IsNotExist(err) {
+		t.Errorf("old raw companion still present, stat err = %v", err)
+	}
+	audit, err := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if strings.Contains(string(audit), `"old"`) || !strings.Contains(string(audit), `"new"`) {
+		t.Errorf("audit after pruning = %q, want only the new line", audit)
+	}
+
+	// Pruning again is a no-op, and zero days disables it entirely.
+	removed, err = st.PruneRecords(testNow, 30)
+	if err != nil || removed != 0 {
+		t.Errorf("second prune removed %d, err %v; want 0, nil", removed, err)
+	}
+	removed, err = st.PruneRecords(testNow, 0)
+	if err != nil || removed != 0 {
+		t.Errorf("disabled prune removed %d, err %v; want 0, nil", removed, err)
 	}
 }
 

@@ -72,15 +72,15 @@ socket paths identical for every daemon.
 **Brute force.** Failed authentication is slowed by Postfix's error sleep and
 Dovecot's failure delay, and banned by Fail2ban. The relay-abuse jail only
 matches "Relay access denied", so a legitimate sender whose bounce notification
-we reject is never banned.
+we reject is never banned. The admin API additionally rate limits each client
+IP (`API_RATE_LIMIT_PER_MINUTE`), so a guessed or stolen token cannot be used
+to hammer it; the limit can be combined with restricting the API to a source
+network via `install.sh --allow-cidr`.
 
 ## Known gaps
 
-- **The API has no rate limiting.** It is protected by a bearer token and can
-  be restricted to a source network with `install.sh --allow-cidr`.
 - **No inbound filtering.** Mail that reaches the intake addresses is stored,
-  not scanned.
-- **Zip DMARC reports** are stored but not parsed.
+  not scanned. Records are pruned after `RETENTION_DAYS` (30 by default).
 - **Fail2ban's default ban action** uses iptables. On a host that has moved
   entirely to nftables, adjust `banaction` in `jail.local`.
 

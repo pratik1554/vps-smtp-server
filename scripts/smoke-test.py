@@ -207,7 +207,7 @@ def _dkim_canon_body(body: bytes, mode: str) -> bytes:
     while lines and lines[-1] == b"":
         lines.pop()
     if not lines:
-        return b"\r\n"
+        return b""  # RFC 6376 3.4.4: an empty body is a null input
     return b"\r\n".join(lines) + b"\r\n"
 
 
@@ -224,11 +224,14 @@ def _dkim_tags(header: bytes) -> dict[str, str]:
 
 
 def _dkim_strip_b(header: bytes) -> bytes:
-    for pattern in (rb"(;\s*b\s*=)[^;]*", rb"(:\s*b\s*=)[^;]*"):
-        regex = re.compile(pattern, re.IGNORECASE)
-        if regex.search(header):
-            return regex.sub(lambda m: m.group(1), header, count=1)
-    return header
+    # RFC 6376 3.7: the value of the b= tag is treated as empty when the
+    # DKIM-Signature header itself is hashed; the tag name and "=" remain.
+    fws = rb"(?:(?:\s*\r?\n)?\s+)?"
+    regex = re.compile(
+        rb"([;:]\s*b" + fws + rb"=)(?:" + fws + rb"[a-zA-Z0-9+/=])*(?:\r?\n\Z)?",
+        re.IGNORECASE,
+    )
+    return regex.sub(lambda match: match.group(1), header, count=1)
 
 
 def _der_next(data: bytes, pos: int) -> tuple[int, bytes, int]:
@@ -285,9 +288,18 @@ def verify_dkim(raw: bytes, domain: str, selector: str, dns_txt: str) -> tuple[b
     """Verifies the DKIM-Signature on raw against a DKIM TXT record."""
     try:
         headers, body = _dkim_split(raw)
+        # Match the signature for this domain and selector. Fall back to the
+        # topmost signature so a mismatch is reported against our own header
+        # rather than an unrelated one.
         sig_header = None
-        for header in reversed(headers):
-            if header.split(b":", 1)[0].strip().lower() == b"dkim-signature":
+        for header in headers:
+            if header.split(b":", 1)[0].strip().lower() != b"dkim-signature":
+                continue
+            if sig_header is None:
+                sig_header = header
+            candidate = _dkim_tags(header)
+            if (candidate.get("d", "").lower() == domain.lower()
+                    and candidate.get("s", "").lower() == selector.lower()):
                 sig_header = header
                 break
         if sig_header is None:
@@ -334,6 +346,10 @@ def verify_dkim(raw: bytes, domain: str, selector: str, dns_txt: str) -> tuple[b
 
         data = b"".join(_dkim_canon_header(h, header_mode) for h in signed_headers)
         data += _dkim_canon_header(_dkim_strip_b(sig_header), header_mode)
+        # RFC 6376 3.7: the trailing CRLF of the DKIM-Signature header field
+        # itself is not included in the signed data.
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
 
         public_key = None
         for part in dns_txt.split(";"):

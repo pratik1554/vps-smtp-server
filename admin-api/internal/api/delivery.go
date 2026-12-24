@@ -122,7 +122,27 @@ func (s *Server) SyncDelivery(ctx context.Context) error {
 		}
 		if err := s.st.UpdateMessageStatus(msg.ID, status); err != nil {
 			s.log.Warn("cannot update a delivery status", "err", err)
+			continue
 		}
+		updated, ok := s.st.Message(msg.ID)
+		if !ok {
+			updated = msg
+			updated.Status = status
+		}
+		webhookEvent := model.EventMessageDelivered
+		switch eventType {
+		case model.EventDeferred:
+			webhookEvent = model.EventMessageDeferred
+		case model.EventBounced:
+			webhookEvent = model.EventMessageBounced
+		}
+		s.emit(webhookEvent, map[string]any{
+			"message":   updated,
+			"detail":    ev.Detail,
+			"recipient": ev.Recipient,
+			"queue_id":  ev.QueueID,
+			"at":        ev.At,
+		})
 	}
 	return nil
 }
@@ -175,6 +195,7 @@ func (s *Server) handleCreateSuppression(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.st.Audit("suppression.create", "api", map[string]any{"domain": d.Name, "email": email})
+	s.emit(model.EventSuppressionCreated, sup)
 	httpx.WriteJSON(w, http.StatusCreated, sup)
 }
 
@@ -190,6 +211,10 @@ func (s *Server) handleDeleteSuppression(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.st.Audit("suppression.delete", "api", map[string]any{"domain": domain, "email": email})
+	s.emit(model.EventSuppressionDeleted, map[string]any{
+		"domain": model.NormalizeDomain(domain),
+		"email":  email,
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -96,6 +96,16 @@ def api_as(token: str, method: str, path: str, body: object = None, expect: int 
     return json.loads(payload) if payload else {}
 
 
+def unauthenticated_get(path: str) -> tuple[int, object, bytes]:
+    """Fetches a public dashboard asset without any Authorization header."""
+    request = urllib.request.Request(API + path)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+
+
 def insecure_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
     context.check_hostname = False
@@ -966,6 +976,81 @@ def main() -> int:
         verified, detail = verify_dkim(sink_bytes(rotated_sink), DOMAIN, prepared["selector"], rotated_txt)
         check("the rotated DKIM key signs and verifies", verified, detail)
 
+    print("\n== dashboard and webhooks ==")
+    status, headers, body = unauthenticated_get("/")
+    check("the dashboard is served without authentication",
+          status == 200 and b"vps-smtp-server" in body, status)
+    check("the dashboard sends a strict content security policy",
+          "default-src 'self'" in headers.get("Content-Security-Policy", "")
+          and "unsafe-inline" not in headers.get("Content-Security-Policy", ""),
+          headers.get("Content-Security-Policy", ""))
+    js_status, js_headers, js_body = unauthenticated_get("/assets/dashboard.js")
+    check("the dashboard script is served as JavaScript",
+          js_status == 200 and "javascript" in js_headers.get("Content-Type", "")
+          and b"/v1/webhooks" in js_body,
+          f"{js_status} {js_headers.get('Content-Type', '')}")
+
+    me = api("GET", "/v1/me")
+    check("the admin token identity is reported",
+          me.get("api_key") is False and "admin" in me.get("scopes", []), me)
+
+    events = api("GET", "/v1/webhook-events")
+    check("the webhook event catalogue is available",
+          any(event.get("type") == "message.delivered" for event in events), events)
+    hook = api("POST", "/v1/webhooks", {
+        "name": "smoke-webhook",
+        "url": "https://hooks.example.invalid/vps-smtp",
+        "description": "smoke test endpoint",
+        "events": ["message.delivered", "bounce.received"],
+    }, expect=201)
+    hook_id = hook.get("id", "")
+    hook_secret = hook.get("secret", "")
+    check("a webhook endpoint is created with a signing secret shown once",
+          bool(hook_id) and hook_secret.startswith("whsec_"), hook)
+    listed = api("GET", "/v1/webhooks")
+    check("the webhook list omits the signing secret",
+          any(entry.get("id") == hook_id for entry in listed)
+          and all("secret" not in entry for entry in listed)
+          and hook_secret not in json.dumps(listed), listed)
+    try:
+        api("POST", "/v1/webhooks", {
+            "name": "bad-webhook", "url": "https://127.0.0.1/hook", "events": ["*"],
+        }, expect=400)
+        check("a private webhook URL is refused", True)
+    except AssertionError as exc:
+        check("a private webhook URL is refused", False, str(exc))
+    updated = api("PUT", f"/v1/webhooks/{hook_id}", {"description": "smoke test updated"})
+    check("a webhook endpoint can be updated",
+          updated.get("description") == "smoke test updated", updated)
+    test_delivery = api("POST", f"/v1/webhooks/{hook_id}/test", {}, expect=202)
+    check("a test webhook delivery is queued",
+          bool(test_delivery.get("id")) and test_delivery.get("event_type") == "webhook.test",
+          test_delivery)
+
+    def attempted_delivery():
+        rows = api("GET", f"/v1/webhook-deliveries?webhook_id={hook_id}")
+        return rows[0] if rows else None
+
+    delivery = wait_for(attempted_delivery, lambda d: bool(d and d.get("attempts", 0) >= 1), timeout=60)
+    check("the webhook worker attempts the test delivery",
+          bool(delivery and delivery.get("attempts", 0) >= 1), delivery)
+    if delivery:
+        detail = api("GET", f"/v1/webhook-deliveries/{delivery['id']}")
+        payload = (detail.get("delivery") or {}).get("payload") or {}
+        attempts = detail.get("attempts") or []
+        check("the webhook payload carries the test event",
+              payload.get("type") == "webhook.test" and bool(payload.get("id")), detail)
+        check("the failed webhook attempt is recorded",
+              bool(attempts) and bool(attempts[-1].get("error")), attempts)
+        retried = api("POST", f"/v1/webhook-deliveries/{delivery['id']}/retry", {}, expect=202)
+        check("a failed webhook delivery can be retried", retried.get("status") == "pending", retried)
+    api("DELETE", f"/v1/webhooks/{hook_id}", expect=204)
+    try:
+        api("GET", f"/v1/webhooks/{hook_id}", expect=404)
+        check("the webhook endpoint is deleted", True)
+    except AssertionError as exc:
+        check("the webhook endpoint is deleted", False, str(exc))
+
     print("\n== scoped API keys ==")
     key = api("POST", "/v1/api-keys", {"name": "smoke-read", "scopes": ["read"]}, expect=201)
     key_token = key.get("token", "")
@@ -979,6 +1064,12 @@ def main() -> int:
             check("a read key may not write", True)
         except AssertionError as exc:
             check("a read key may not write", False, str(exc))
+        try:
+            api_as(key_token, "POST", "/v1/webhooks",
+                   {"name": "nope", "url": "https://hooks.example.invalid/x", "events": ["*"]}, expect=403)
+            check("a read key may not manage webhooks", True)
+        except AssertionError as exc:
+            check("a read key may not manage webhooks", False, str(exc))
         try:
             api_as(key_token, "GET", "/v1/api-keys", expect=403)
             check("a read key may not manage keys", True)

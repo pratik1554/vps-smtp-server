@@ -156,7 +156,9 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 
 	s.st.Audit("domain.create", "api", map[string]any{"domain": name, "selector": info.Selector})
 	s.reconcileOrLog(r)
-	httpx.WriteJSON(w, http.StatusCreated, s.domainView(d))
+	view := s.domainView(d)
+	s.emit(model.EventDomainCreated, view)
+	httpx.WriteJSON(w, http.StatusCreated, view)
 }
 
 func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
@@ -171,6 +173,7 @@ func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.Audit("domain.delete", "api", map[string]any{"domain": name})
 	s.reconcileOrLog(r)
+	s.emit(model.EventDomainDeleted, map[string]any{"domain": name})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -198,7 +201,9 @@ func (s *Server) handleSetQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.Audit("domain.quota", "api", map[string]any{"domain": d.Name, "quota": quota})
 	s.reconcileOrLog(r)
-	httpx.WriteJSON(w, http.StatusOK, s.domainView(d))
+	view := s.domainView(d)
+	s.emit(model.EventDomainUpdated, view)
+	httpx.WriteJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleDomainDNS(w http.ResponseWriter, r *http.Request) {
@@ -309,7 +314,7 @@ func (s *Server) handleDKIMPrepare(w http.ResponseWriter, r *http.Request) {
 	s.st.Audit("dkim.prepare", "api", map[string]any{"domain": d.Name, "selector": info.Selector})
 	s.reconcileOrLog(r)
 
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"domain":   d.Name,
 		"selector": info.Selector,
 		"record": dnsrec.Record{
@@ -319,7 +324,9 @@ func (s *Server) handleDKIMPrepare(w http.ResponseWriter, r *http.Request) {
 			TTL:   300,
 		},
 		"next": "publish the record, wait for it to propagate, verify it with /verify, then call /dkim/activate",
-	})
+	}
+	s.emit(model.EventDomainDKIMPrepared, resp)
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 // handleDKIMActivate switches signing to the pending key.
@@ -346,7 +353,9 @@ func (s *Server) handleDKIMActivate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.Audit("dkim.activate", "api", map[string]any{"domain": d.Name, "selector": pending.Selector})
 	s.reconcileOrLog(r)
-	httpx.WriteJSON(w, http.StatusOK, s.domainView(d))
+	view := s.domainView(d)
+	s.emit(model.EventDomainDKIMRotated, view)
+	httpx.WriteJSON(w, http.StatusOK, view)
 }
 
 // pruneKeys keeps the active key and the two most recent retired ones, so that

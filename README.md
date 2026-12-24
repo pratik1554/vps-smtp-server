@@ -2,8 +2,8 @@
 
 A production-shaped outbound SMTP relay for a single VPS: authenticated
 submission, DKIM signing, per-domain warm-up quotas, bounce and DMARC intake,
-and a small REST API to manage it all. One command installs it on a fresh
-Ubuntu 24.04 server.
+signed webhooks, a web dashboard, and a small REST API to manage it all. One
+command installs it on a fresh Ubuntu 24.04 server.
 
 It wraps battle-tested mail software instead of reimplementing SMTP: Postfix
 does the protocol, queuing and retries, Dovecot verifies credentials, Rspamd
@@ -49,6 +49,9 @@ Then:
 ./scripts/healthcheck.sh                      # verifies DNS, TLS, ports, agent, queue
 ```
 
+Open `https://smtp-admin.<domain>/` for the dashboard and sign in with
+`ADMIN_TOKEN` from `.env`.
+
 The PTR record is not in that list on purpose: it is set in the VPS provider's
 control panel, not in DNS.
 
@@ -70,6 +73,27 @@ mail traffic directly:
 - **admin-api** — the REST API, the Postfix policy service and the state store.
 - **caddy** — the only ACME client; the mail agent copies its certificate into
   Postfix and reloads it.
+
+## Dashboard and webhooks
+
+The admin hostname serves a single-page dashboard at `/` with strict CSP and
+no external dependencies: health, accounts, domains/DKIM, delivery history,
+bounces, suppressions, queue, logs, webhooks and API keys. The operator signs
+in with `ADMIN_TOKEN` or a scoped API key; it is kept only in that tab's
+`sessionStorage` and sent as a `Bearer` header. The admin API container serves
+the dashboard as well as the REST API, policy service and webhook worker.
+
+Webhooks are durable outbox deliveries from SQLite with HMAC-SHA256 signatures,
+timestamped signatures, bounded timeouts, exponential-backoff retries, a
+dead-letter state with manual retry, and delivery history. Endpoints must be
+public HTTPS URLs: SSRF protection validates the URL on save and re-checks
+every resolved IP at dial time, disables proxies and never follows redirects.
+Events cover message lifecycle, bounces, DMARC, suppressions, domain and DKIM
+changes, account changes and API key lifecycle; subscriptions support `*`,
+category wildcards (`message.*`) and exact event names. Secrets are shown once
+at creation or rotation and omitted from list/detail responses. See
+[docs/api.md](docs/api.md) for the API contract and verification example, and
+[docs/runbook.md](docs/runbook.md) for day-to-day operation.
 
 ## What the policy service enforces
 
@@ -128,7 +152,7 @@ docker-compose.yml         the three services
 config/                    Postfix, Dovecot, Rspamd, Caddy, Fail2ban, rsyslog, logrotate
 mail/                      mail container image and entrypoint
 caddy/                     Caddy image and Caddyfile generator
-admin-api/                 Go module: REST API, policy service, mail agent
+admin-api/                 Go module: REST API, policy service, mail agent, webhooks and embedded dashboard
 scripts/                   preflight, DNS output, health check, backup, restore, smoke test
 docs/                      runbook, API reference, security notes, deliverability guide
 ```
@@ -168,8 +192,9 @@ It also checks that AUTH is hidden before STARTTLS, that a submitted message is
 DKIM signed and that the signature verifies cryptographically (body hash and
 RSA signature against the domain's published key), that bounce
 suppression only happens for a verified 5.1.1 bounce, that delivery records
-reach `delivered` with lifecycle events, and that API keys are scoped and
-revocable. CI runs the same test on every push, followed by
+reach `delivered` with lifecycle events, that API keys are scoped and
+revocable, and that the dashboard, webhook management, safe URL rejection and
+webhook worker retry bookkeeping work. CI runs the same test on every push, followed by
 `scripts/test-recovery.sh`, which exercises backup, restore, rollback and
 restart recovery against the live stack (`sudo` is required).
 

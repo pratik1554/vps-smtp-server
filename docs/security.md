@@ -54,6 +54,27 @@ carry `read`, `write` or `admin` scopes, are stored as SHA-256 hashes and are
 shown once at creation. A read-only key cannot change accounts, domains or
 suppressions.
 
+**Dashboard.** The embedded dashboard is static HTML/CSS/JS served by the admin
+API with no external dependencies, no inline scripts or styles, and a strict
+`Content-Security-Policy` (`default-src 'self'`, `frame-ancestors 'none'`, no
+`unsafe-inline`). Static assets require no authentication and contain no data;
+the token is entered in the browser, sent only as a `Bearer` header, and kept
+in that tab's `sessionStorage` so closing the tab signs out. No server-side
+session or cookie exists to steal via CSRF, and Caddy still adds HSTS and
+anti-framing headers.
+
+**Webhooks are SSRF-safe and signed.** Endpoint URLs must be HTTPS without
+credentials or fragments; hostnames must be fully qualified and public.
+Loopback, private, link-local, carrier-grade NAT, multicast and documentation
+ranges are rejected when saved and re-checked against every resolved address
+immediately before dialing, with HTTP proxies disabled and redirects treated
+as failures. This also prevents DNS rebinding and metadata-service access.
+Secrets are generated server-side, shown once at creation or rotation, omitted
+from all list/detail responses and stored in the 0600 SQLite state database.
+Each attempt is signed with HMAC-SHA256 over the timestamp and raw body, has a
+timeout and bounded response read, and fails into a durable retry queue with
+exponential backoff and a dead-letter state that operators can retry manually.
+
 **No AUTH on port 25.** Authentication is disabled globally and enabled only on
 587 and 465, and `smtpd_tls_auth_only` keeps credentials off unencrypted
 connections.

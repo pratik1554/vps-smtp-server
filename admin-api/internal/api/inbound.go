@@ -67,6 +67,7 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 				httpx.WriteError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			s.emit(model.EventDMARCReceived, *report)
 			record.Kind = "dmarc"
 		}
 	default:
@@ -104,7 +105,7 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 					// rejection) are recorded but left mailable: they can be
 					// fixed, and suppressing them would lose legitimate mail.
 					if f.Suppress && f.FinalRecipient != "" {
-						if err := s.st.AddSuppression(model.Suppression{
+						sup := model.Suppression{
 							Domain:    msg.Domain,
 							Email:     f.FinalRecipient,
 							Reason:    "user unknown (5.1.1)",
@@ -112,8 +113,11 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 							Source:    "bounce",
 							MessageID: msg.ID,
 							At:        now,
-						}); err != nil {
+						}
+						if err := s.st.AddSuppression(sup); err != nil {
 							s.log.Error("cannot record suppression", "err", err)
+						} else {
+							s.emit(model.EventSuppressionCreated, sup)
 						}
 						_ = s.st.AddEvent(model.Event{
 							MessageID: msg.ID,
@@ -139,6 +143,7 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 				httpx.WriteError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			s.emit(model.EventBounceReceived, b)
 			record.Kind = "bounce"
 		}
 	}
@@ -226,7 +231,25 @@ func (s *Server) recordBounceEvent(msg model.Message, f bounce.Failure, at time.
 	}
 	if err := s.st.UpdateMessageStatus(msg.ID, status); err != nil {
 		s.log.Warn("cannot update the delivery status", "err", err)
+		return
 	}
+	updated, ok := s.st.Message(msg.ID)
+	if !ok {
+		updated = msg
+		updated.Status = status
+	}
+	webhookEvent := model.EventMessageBounced
+	if eventType == model.EventDeferred {
+		webhookEvent = model.EventMessageDeferred
+	}
+	s.emit(webhookEvent, map[string]any{
+		"message":   updated,
+		"detail":    strings.TrimSpace(detail),
+		"recipient": f.FinalRecipient,
+		"queue_id":  msg.QueueID,
+		"failure":   f,
+		"at":        at,
+	})
 }
 
 // isDMARCRecipient reports whether the message was addressed to the DMARC

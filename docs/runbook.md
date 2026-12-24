@@ -11,6 +11,53 @@ export API=https://smtp-admin.example.com
 Run the API calls from a machine that can reach the admin hostname. On the
 server itself you can use `http://127.0.0.1:8080` instead of `$API`.
 
+## Dashboard
+
+Open `https://smtp-admin.example.com/` (the admin hostname from `.env`) and
+sign in with `ADMIN_TOKEN` (or a scoped API key). The dashboard is served by
+the admin API itself; it shows health, delivery records, bounces, queue, logs
+and lets you manage accounts, domains, quotas, DKIM rotation, suppressions,
+webhooks and API keys within the token's scopes.
+
+The token stays in the browser tab's `sessionStorage` and is sent only as a
+`Bearer` header. Closing the tab signs out. Use a read-only key on a shared
+monitoring screen if you do not want that browser to be able to change state.
+
+## Webhooks
+
+Create an endpoint with the dashboard (Webhooks → New webhook) or the API:
+
+```bash
+curl -X POST $API/v1/webhooks \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"billing","url":"https://hooks.example.com/vps-smtp","events":["message.delivered","bounce.*","suppression.*"]}'
+```
+
+The response includes a `whsec_...` signing secret exactly once; store it in
+the receiver. Use `*` for every event or category wildcards such as
+`message.*`; `GET /v1/webhook-events` lists every event type. Save the secret
+before leaving the dialog, verify `X-VPS-SMTP-Signature` against the raw
+request body as shown in [api.md](api.md), and treat `X-VPS-SMTP-Event-ID` as
+the idempotency key.
+
+Use **Test** (or `POST /v1/webhooks/<id>/test`) to enqueue a `webhook.test`
+event, then watch the delivery table on the Webhooks page:
+
+- `pending`: queued or retrying with exponential backoff; the table shows the
+  next attempt time and last error.
+- `dead`: all `WEBHOOK_MAX_ATTEMPTS` attempts failed. Fix the receiver or URL
+  and press **Retry** (`POST /v1/webhook-deliveries/<id>/retry`).
+- `succeeded`: the receiver returned a 2xx response.
+
+Click **Details** on a delivery to see the exact JSON payload and every
+attempt. Delivery secrets are never listed again; if one leaks, rotate it
+with **Rotate secret** and update the receiver immediately. Webhook targets
+must be public HTTPS URLs — private addresses, localhost and redirects are
+blocked deliberately. Tune `WEBHOOK_TIMEOUT`, `WEBHOOK_MAX_ATTEMPTS`,
+`WEBHOOK_RETRY_BASE` and `WEBHOOK_RETRY_MAX` in `.env` if your receiver needs a
+different retry profile, then `docker compose up -d admin-api`.
+
 ## Add a sending domain
 
 ```bash

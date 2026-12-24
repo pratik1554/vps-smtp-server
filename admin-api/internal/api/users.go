@@ -156,6 +156,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	s.reconcileOrLog(r)
 
 	view := s.userView(u)
+	s.emit(model.EventUserCreated, view)
 	view.Password = password
 	httpx.WriteJSON(w, http.StatusCreated, view)
 }
@@ -199,7 +200,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	s.st.Audit("user.update", "api", map[string]any{"username": name})
 	s.reconcileOrLog(r)
 
-	httpx.WriteJSON(w, http.StatusOK, s.userView(u))
+	view := s.userView(u)
+	s.emit(model.EventUserUpdated, view)
+	httpx.WriteJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleRotatePassword(w http.ResponseWriter, r *http.Request) {
@@ -243,6 +246,7 @@ func (s *Server) handleRotatePassword(w http.ResponseWriter, r *http.Request) {
 	s.reconcileOrLog(r)
 
 	view := s.userView(u)
+	s.emit(model.EventUserUpdated, view)
 	view.Password = password
 	httpx.WriteJSON(w, http.StatusOK, view)
 }
@@ -259,6 +263,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.Audit("user.delete", "api", map[string]any{"username": name})
 	s.reconcileOrLog(r)
+	s.emit(model.EventUserDeleted, map[string]any{"username": name})
 	w.WriteHeader(http.StatusNoContent)
 }
 

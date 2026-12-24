@@ -360,9 +360,9 @@ func TestMessageCorrelation(t *testing.T) {
 	}
 
 	// The end-of-data hook links the queue id and records the queued event.
-	n, err := st.AttachQueueID("127.0.0.1:1234|a@example.com", "ABC123")
-	if err != nil || n != 1 {
-		t.Fatalf("attach queue id = %d, %v; want 1, nil", n, err)
+	linked, err := st.AttachQueueID("127.0.0.1:1234|a@example.com", "ABC123")
+	if err != nil || len(linked) != 1 || linked[0].ID != "m2" {
+		t.Fatalf("attach queue id = %+v, %v; want [m2], nil", linked, err)
 	}
 	m, ok := st.MatchMessageByQueue("ABC123", "rcpt@elsewhere.test")
 	if !ok || m.ID != "m2" {

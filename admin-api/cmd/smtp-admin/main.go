@@ -22,6 +22,7 @@ import (
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/config"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/policy"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/webhook"
 )
 
 func main() {
@@ -85,8 +86,19 @@ func run() error {
 	defer st.Close()
 
 	ag := agentclient.New(cfg.AgentURL, cfg.AgentToken)
+	wh := webhook.NewService(st, logger, webhook.Options{
+		Timeout:     cfg.WebhookTimeout,
+		MaxAttempts: cfg.WebhookMaxAttempts,
+		RetryBase:   cfg.WebhookRetryBase,
+		RetryMax:    cfg.WebhookRetryMax,
+	})
 	pol := policy.New(st, logger, policy.Options{
 		Hostname: cfg.SMTPHostname,
+		OnEvent: func(eventType string, data any) {
+			if err := wh.Emit(eventType, data); err != nil {
+				logger.Warn("cannot queue webhook event", "event", eventType, "err", err)
+			}
+		},
 	})
 	srv := api.New(api.Config{
 		AdminToken:            cfg.AdminToken,
@@ -100,6 +112,7 @@ func run() error {
 		BounceCorrelationDays: cfg.BounceCorrelationDays,
 		StateDir:              cfg.StateDir,
 		DiskWarnPercent:       cfg.DiskWarnPercent,
+		Webhooks:              wh,
 	}, st, ag, pol.Metrics(), logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -132,6 +145,7 @@ func run() error {
 		errCh <- nil
 	}()
 	go reconcileLoop(ctx, srv, st, logger, cfg.RetentionDays)
+	go wh.Run(ctx)
 
 	logger.Info("smtp-admin started",
 		"api", cfg.APIListen, "policy", cfg.PolicyListen, "state", cfg.StateDir)

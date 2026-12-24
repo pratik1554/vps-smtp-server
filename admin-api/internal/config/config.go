@@ -152,6 +152,10 @@ type Admin struct {
 	RateLimitPerMinute    int
 	BounceCorrelationDays int
 	DiskWarnPercent       float64
+	WebhookTimeout        time.Duration
+	WebhookMaxAttempts    int
+	WebhookRetryBase      time.Duration
+	WebhookRetryMax       time.Duration
 }
 
 // LoadAdmin reads the admin API configuration.
@@ -221,6 +225,30 @@ func LoadAdmin() (Admin, error) {
 	}
 	if c.DiskWarnPercent, err = envPercentage("DISK_WARN_PERCENT", 85); err != nil {
 		return c, err
+	}
+	if c.WebhookTimeout, err = envDuration("WEBHOOK_TIMEOUT", 10*time.Second); err != nil {
+		return c, err
+	}
+	if c.WebhookTimeout <= 0 || c.WebhookTimeout > 60*time.Second {
+		return c, fmt.Errorf("WEBHOOK_TIMEOUT must be greater than 0 and at most 60s")
+	}
+	if c.WebhookMaxAttempts, err = envInt("WEBHOOK_MAX_ATTEMPTS", 8); err != nil {
+		return c, err
+	}
+	if c.WebhookMaxAttempts < 1 || c.WebhookMaxAttempts > 50 {
+		return c, fmt.Errorf("WEBHOOK_MAX_ATTEMPTS must be between 1 and 50")
+	}
+	if c.WebhookRetryBase, err = envDuration("WEBHOOK_RETRY_BASE", 15*time.Second); err != nil {
+		return c, err
+	}
+	if c.WebhookRetryMax, err = envDuration("WEBHOOK_RETRY_MAX", 6*time.Hour); err != nil {
+		return c, err
+	}
+	if c.WebhookRetryBase <= 0 {
+		return c, fmt.Errorf("WEBHOOK_RETRY_BASE must be greater than 0")
+	}
+	if c.WebhookRetryMax < c.WebhookRetryBase {
+		return c, fmt.Errorf("WEBHOOK_RETRY_MAX must be at least WEBHOOK_RETRY_BASE")
 	}
 	return c, nil
 }

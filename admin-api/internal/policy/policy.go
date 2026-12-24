@@ -59,6 +59,9 @@ type Options struct {
 	// Hostname is the mail hostname, which is treated as one of our own
 	// domains so that postmaster@<mail hostname> is accepted.
 	Hostname string
+	// OnEvent, when set, receives lifecycle events for webhook fanout. It
+	// must not block for long and must not fail a policy decision.
+	OnEvent func(eventType string, data any)
 	// Now can be replaced in tests.
 	Now func() time.Time
 }
@@ -233,11 +236,27 @@ func (s *Server) endOfData(a map[string]string) string {
 	if session == "" || queueID == "" {
 		return "dunno"
 	}
-	if _, err := s.st.AttachQueueID(session, queueID); err != nil {
+	if linked, err := s.st.AttachQueueID(session, queueID); err != nil {
 		s.log.Warn("cannot attach queue id to delivery records", "err", err)
+	} else {
+		for _, msg := range linked {
+			s.emit(model.EventMessageQueued, map[string]any{
+				"message": msg,
+				"detail":  "accepted into the Postfix queue",
+			})
+		}
 	}
 	s.metrics.inc("submission_queued")
 	return "dunno"
+}
+
+// emit passes an event to the webhook fanout without letting a failure change
+// a mail decision.
+func (s *Server) emit(eventType string, data any) {
+	if s.opts.OnEvent == nil {
+		return
+	}
+	s.opts.OnEvent(eventType, data)
 }
 
 // inbound handles unauthenticated mail on port 25.
@@ -347,6 +366,10 @@ func (s *Server) recordSubmission(account, sender, domain, recipient, session st
 	}); err != nil {
 		s.log.Warn("cannot record the submission event", "err", err)
 	}
+	s.emit(model.EventMessageSubmitted, map[string]any{
+		"message": msg,
+		"detail":  "accepted by the policy service",
+	})
 }
 
 // newBounceToken returns the opaque identifier a client may put in the

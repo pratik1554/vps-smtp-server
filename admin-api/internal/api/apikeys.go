@@ -68,6 +68,12 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.st.Audit("api_key.create", "api", map[string]any{"id": key.ID, "name": name, "scopes": scopes})
+	s.emit(model.EventAPIKeyCreated, map[string]any{
+		"id":         key.ID,
+		"name":       key.Name,
+		"scopes":     key.Scopes,
+		"created_at": key.CreatedAt,
+	})
 
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
 		"id":         key.ID,
@@ -89,6 +95,7 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.st.Audit("api_key.delete", "api", map[string]any{"id": id})
+	s.emit(model.EventAPIKeyDeleted, map[string]any{"id": id})
 	w.WriteHeader(http.StatusNoContent)
 }
 

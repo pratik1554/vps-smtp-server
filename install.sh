@@ -186,6 +186,10 @@ RETENTION_DAYS=30
 API_RATE_LIMIT_PER_MINUTE=300
 BOUNCE_CORRELATION_DAYS=30
 DISK_WARN_PERCENT=85
+WEBHOOK_TIMEOUT=10s
+WEBHOOK_MAX_ATTEMPTS=8
+WEBHOOK_RETRY_BASE=15s
+WEBHOOK_RETRY_MAX=6h
 
 ADMIN_TOKEN=${ADMIN_TOKEN}
 INTERNAL_TOKEN=${INTERNAL_TOKEN}
@@ -356,4 +360,4 @@ printf '     in your VPS provider control panel.\n'
 printf '  2. Verify:                 ./scripts/healthcheck.sh\n'
 printf '  3. Send one test message to a Gmail account and read the headers.\n'
 printf '  4. Read docs/deliverability.md before sending more than a few messages.\n'
-printf '  5. The admin API is at https://%s (token in .env).\n\n' "$ADMIN_HOSTNAME_ARG"
+printf '  5. Open the dashboard at https://%s and sign in with ADMIN_TOKEN from .env.\n\n' "$ADMIN_HOSTNAME_ARG"

@@ -137,8 +137,19 @@ if health=$(api_call GET /healthz 2>/dev/null); then
 			fail "DKIM key $line"
 		done <<<"$keys"
 	fi
+
+	dead=$(printf '%s' "$health" | jq -r '.webhooks.dead_deliveries // 0' 2>/dev/null || echo 0)
+	if [ "${dead:-0}" -gt 0 ]; then
+		note "$dead webhook delivery/deliveries are dead; inspect the Webhooks page or /v1/webhook-deliveries?status=dead"
+	fi
 else
 	fail "the admin API is not answering on 127.0.0.1:8080"
+fi
+
+if curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:8080/ 2>/dev/null; then
+	pass "the dashboard is served on the admin API"
+else
+	fail "the dashboard is not being served"
 fi
 
 printf '\n== DNS ==\n'

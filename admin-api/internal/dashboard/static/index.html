@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#0f172a">
+  <title>vps-smtp-server admin</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/dashboard.css">
+  <script src="/assets/dashboard.js" defer></script>
+</head>
+<body>
+  <div id="login" class="login-shell" hidden>
+    <form id="login-form" class="login-card" autocomplete="off">
+      <div class="login-brand">
+        <img src="/assets/favicon.svg" alt="" width="40" height="40">
+        <div>
+          <h1>vps-smtp-server</h1>
+          <p>Admin dashboard</p>
+        </div>
+      </div>
+      <label class="field">
+        <span>Admin token</span>
+        <input id="login-token" name="token" type="password" placeholder="ADMIN_TOKEN from .env" autocomplete="current-password" required spellcheck="false">
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Sign in</button>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <p class="login-note">The token is sent only as a Bearer header to this server and is kept in this browser tab's session storage. Close the tab to sign out automatically.</p>
+    </form>
+  </div>
+
+  <div id="app" class="app-shell" hidden>
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <img src="/assets/favicon.svg" alt="" width="28" height="28">
+        <div>
+          <strong>vps-smtp</strong>
+          <span>control panel</span>
+        </div>
+      </div>
+      <nav class="nav" aria-label="Sections">
+        <a href="#/overview" data-route="overview">Overview</a>
+        <a href="#/accounts" data-route="accounts">Accounts</a>
+        <a href="#/domains" data-route="domains">Domains &amp; DKIM</a>
+        <a href="#/delivery" data-route="delivery">Delivery</a>
+        <a href="#/bounces" data-route="bounces">Bounces</a>
+        <a href="#/suppressions" data-route="suppressions">Suppressions</a>
+        <a href="#/queue" data-route="queue">Queue &amp; Logs</a>
+        <a href="#/webhooks" data-route="webhooks">Webhooks</a>
+        <a href="#/api-keys" data-route="api-keys">API keys</a>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="whoami" class="whoami"></div>
+        <button id="logout" type="button" class="btn btn-ghost btn-block">Sign out</button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <button id="menu-toggle" type="button" class="btn btn-ghost menu-toggle" aria-label="Toggle navigation">Menu</button>
+        <h1 id="page-title">Overview</h1>
+        <div id="connection" class="connection"></div>
+      </header>
+      <div id="readonly-banner" class="banner" hidden></div>
+      <main id="content" class="content" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+  <noscript><p class="noscript">The admin dashboard requires JavaScript. The REST API remains available.</p></noscript>
+</body>
+</html>

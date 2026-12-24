@@ -142,6 +142,45 @@ func TestRateLimitDisabledByZero(t *testing.T) {
 	}
 }
 
+func TestDashboardIsServedWithoutAuthButAPIStillRequiresToken(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	s := New(Config{AdminToken: "secret"}, st, nil, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := s.Handler()
+
+	call := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := call(http.MethodGet, "/")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Errorf("dashboard CSP missing: %q", rec.Header().Get("Content-Security-Policy"))
+	}
+	if !strings.Contains(rec.Body.String(), "vps-smtp-server") {
+		t.Errorf("dashboard index is missing its title")
+	}
+	if rec := call(http.MethodGet, "/assets/dashboard.js"); rec.Code != http.StatusOK ||
+		!strings.HasPrefix(rec.Header().Get("Content-Type"), "text/javascript") {
+		t.Errorf("dashboard JS = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if rec := call(http.MethodGet, "/v1/users"); rec.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated API call = %d, want 401", rec.Code)
+	}
+	if rec := call(http.MethodGet, "/v1/me"); rec.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated /v1/me = %d, want 401", rec.Code)
+	}
+}
+
 func TestDesiredStateResolvesAllowedDomains(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {

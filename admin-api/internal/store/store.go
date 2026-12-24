@@ -61,6 +61,8 @@ type Stats struct {
 	Inbound      int
 	Messages     int
 	Events       int
+	Webhooks     int
+	Deliveries   int
 }
 
 // MessageFilter narrows a delivery record listing.
@@ -210,7 +212,7 @@ func Open(dir string) (*Store, error) {
 			return nil, fmt.Errorf("%s: %w", pragma, err)
 		}
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + webhookSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
@@ -810,10 +812,11 @@ func (s *Store) MatchMessageByToken(token string) (model.Message, bool) {
 }
 
 // AttachQueueID links every record of one SMTP session to the queue id Postfix
-// assigned, and records the queued event.
-func (s *Store) AttachQueueID(session, queueID string) (int, error) {
+// assigned, and records the queued event. The linked records are returned so
+// the policy service can emit webhook events for them.
+func (s *Store) AttachQueueID(session, queueID string) ([]model.Message, error) {
 	if session == "" || queueID == "" {
-		return 0, nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -821,34 +824,33 @@ func (s *Store) AttachQueueID(session, queueID string) (int, error) {
 	res, err := s.db.Exec(`UPDATE messages SET queue_id = ?, updated_at = ?
 		WHERE session = ? AND queue_id = ''`, queueID, ts(time.Now().UTC()), session)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
-	rows, err := s.db.Query(`SELECT id, recipient FROM messages WHERE session = ? AND queue_id = ?`, session, queueID)
+	rows, err := s.db.Query(`SELECT `+messageColumns+` FROM messages
+		WHERE session = ? AND queue_id = ? ORDER BY created_at ASC, id ASC`, session, queueID)
 	if err != nil {
-		return int(n), nil
+		return nil, nil
 	}
-	type row struct{ id, recipient string }
-	var linked []row
+	var linked []model.Message
 	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.id, &r.recipient); err == nil {
-			linked = append(linked, r)
+		if m, ok := scanMessage(rows); ok {
+			linked = append(linked, m)
 		}
 	}
 	rows.Close()
 
 	now := time.Now().UTC()
-	for _, r := range linked {
+	for _, m := range linked {
 		_, _ = s.db.Exec(`INSERT INTO events (id, message_id, at, type, recipient, detail, queue_id)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			NewID(), r.id, ts(now), model.EventQueued, r.recipient, "accepted into the Postfix queue", queueID)
+			NewID(), m.ID, ts(now), model.EventQueued, m.Recipient, "accepted into the Postfix queue", queueID)
 	}
-	return int(n), nil
+	return linked, nil
 }
 
 // UpdateMessageStatus sets the status of a delivery record.
@@ -1223,6 +1225,9 @@ func (s *Store) PruneRecords(now time.Time, keepDays int) (int, error) {
 
 	removed := 0
 	for _, stmt := range []string{
+		`DELETE FROM webhook_attempts WHERE delivery_id IN
+			(SELECT id FROM webhook_deliveries WHERE created_at < ?)`,
+		`DELETE FROM webhook_deliveries WHERE created_at < ?`,
 		`DELETE FROM events WHERE at < ?`,
 		`DELETE FROM messages WHERE created_at < ?`,
 		`DELETE FROM bounces WHERE received_at < ?`,
@@ -1261,6 +1266,8 @@ func (s *Store) Stats() Stats {
 		Inbound:      count(`SELECT COUNT(*) FROM inbound`),
 		Messages:     count(`SELECT COUNT(*) FROM messages`),
 		Events:       count(`SELECT COUNT(*) FROM events`),
+		Webhooks:     count(`SELECT COUNT(*) FROM webhook_endpoints`),
+		Deliveries:   count(`SELECT COUNT(*) FROM webhook_deliveries`),
 	}
 }
 

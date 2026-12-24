@@ -79,6 +79,77 @@ func request(attrs map[string]string) map[string]string {
 	return out
 }
 
+func TestSubmissionEmitsLifecycleEvents(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.UpsertDomain(model.Domain{Name: "example.com", CreatedAt: testNow}); err != nil {
+		t.Fatalf("upsert domain: %v", err)
+	}
+	if err := st.UpsertUser(model.User{
+		Username: "sender@example.com", Hash: "hash", Domains: []string{"example.com"},
+		Enabled: true, CreatedAt: testNow,
+	}); err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+
+	type emitted struct {
+		eventType string
+		data      any
+	}
+	var events []emitted
+	srv := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+		Hostname: "mail.example.com",
+		Now:      func() time.Time { return testNow },
+		OnEvent: func(eventType string, data any) {
+			events = append(events, emitted{eventType: eventType, data: data})
+		},
+	})
+
+	attrs := request(map[string]string{
+		"sasl_username":  "sender@example.com",
+		"sender":         "sender@example.com",
+		"recipient":      "rcpt@elsewhere.test",
+		"client_address": "127.0.0.1",
+		"client_port":    "12345",
+	})
+	if got := srv.decide(attrs); got != "dunno" {
+		t.Fatalf("submission decision = %q", got)
+	}
+	if len(events) != 1 || events[0].eventType != model.EventMessageSubmitted {
+		t.Fatalf("events after submission = %+v", events)
+	}
+	data, ok := events[0].data.(map[string]any)
+	if !ok {
+		t.Fatalf("submitted event data = %T", events[0].data)
+	}
+	msg, ok := data["message"].(model.Message)
+	if !ok || msg.Recipient != "rcpt@elsewhere.test" || msg.Status != model.StatusSubmitted {
+		t.Errorf("submitted message = %+v", data["message"])
+	}
+
+	end := request(map[string]string{
+		"protocol_state": "END-OF-MESSAGE",
+		"sasl_username":  "sender@example.com",
+		"client_address": "127.0.0.1",
+		"client_port":    "12345",
+		"queue_id":       "ABC123",
+	})
+	if got := srv.decide(end); got != "dunno" {
+		t.Fatalf("end-of-data decision = %q", got)
+	}
+	if len(events) != 2 || events[1].eventType != model.EventMessageQueued {
+		t.Fatalf("events after end-of-data = %+v", events)
+	}
+	data, _ = events[1].data.(map[string]any)
+	msg, _ = data["message"].(model.Message)
+	if msg.ID == "" || msg.QueueID != "ABC123" {
+		t.Errorf("queued message = %+v", msg)
+	}
+}
+
 func TestDecide(t *testing.T) {
 	srv, _ := newTestServer(t, 0, 0)
 

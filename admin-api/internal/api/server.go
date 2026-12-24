@@ -20,12 +20,14 @@ import (
 
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentclient"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/dashboard"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/disk"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/policy"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/validate"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/webhook"
 )
 
 // Config is the API's static configuration.
@@ -49,6 +51,9 @@ type Config struct {
 	// DiskWarnPercent marks a filesystem as too full when it reaches this
 	// percentage. Zero disables the warning.
 	DiskWarnPercent float64
+	// Webhooks is the durable webhook service; nil disables event fanout and
+	// test delivery (the management API and store still work).
+	Webhooks *webhook.Service
 }
 
 // syncStatus is the outcome of the last reconciliation with the mail agent.
@@ -62,12 +67,13 @@ type syncStatus struct {
 
 // Server serves the admin API.
 type Server struct {
-	cfg     Config
-	st      *store.Store
-	ag      *agentclient.Client
-	metrics *policy.Metrics
-	log     *slog.Logger
-	limiter *rateLimiter
+	cfg      Config
+	st       *store.Store
+	ag       *agentclient.Client
+	metrics  *policy.Metrics
+	log      *slog.Logger
+	limiter  *rateLimiter
+	webhooks *webhook.Service
 
 	reconcileMu sync.Mutex
 	syncMu      sync.Mutex
@@ -76,7 +82,7 @@ type Server struct {
 
 // New builds the API server.
 func New(cfg Config, st *store.Store, ag *agentclient.Client, metrics *policy.Metrics, log *slog.Logger) *Server {
-	s := &Server{cfg: cfg, st: st, ag: ag, metrics: metrics, log: log}
+	s := &Server{cfg: cfg, st: st, ag: ag, metrics: metrics, log: log, webhooks: cfg.Webhooks}
 	if cfg.RateLimitPerMinute > 0 {
 		s.limiter = newRateLimiter(cfg.RateLimitPerMinute)
 	}
@@ -91,8 +97,13 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /livez", s.handleLive)
+	// The static dashboard is unauthenticated by necessity; every API call it
+	// makes still carries a bearer token and is checked by auth below.
+	mux.Handle("GET /{$}", dashboard.Handler())
+	mux.Handle("GET /assets/{name}", dashboard.Handler())
 	mux.HandleFunc("GET /healthz", s.auth(scopeRead, s.handleHealth))
 	mux.HandleFunc("GET /metrics", s.auth(scopeRead, s.handleMetrics))
+	mux.HandleFunc("GET /v1/me", s.auth(scopeRead, s.handleMe))
 
 	mux.HandleFunc("GET /v1/users", s.auth(scopeRead, s.handleListUsers))
 	mux.HandleFunc("POST /v1/users", s.auth(scopeWrite, s.handleCreateUser))
@@ -133,6 +144,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/api-keys", s.auth(scopeAdmin, s.handleCreateAPIKey))
 	mux.HandleFunc("DELETE /v1/api-keys/{id}", s.auth(scopeAdmin, s.handleDeleteAPIKey))
 
+	mux.HandleFunc("GET /v1/webhook-events", s.auth(scopeRead, s.handleWebhookEvents))
+	mux.HandleFunc("GET /v1/webhooks", s.auth(scopeRead, s.handleListWebhooks))
+	mux.HandleFunc("POST /v1/webhooks", s.auth(scopeWrite, s.handleCreateWebhook))
+	mux.HandleFunc("GET /v1/webhooks/{id}", s.auth(scopeRead, s.handleGetWebhook))
+	mux.HandleFunc("PUT /v1/webhooks/{id}", s.auth(scopeWrite, s.handleUpdateWebhook))
+	mux.HandleFunc("DELETE /v1/webhooks/{id}", s.auth(scopeWrite, s.handleDeleteWebhook))
+	mux.HandleFunc("POST /v1/webhooks/{id}/rotate-secret", s.auth(scopeWrite, s.handleRotateWebhookSecret))
+	mux.HandleFunc("POST /v1/webhooks/{id}/test", s.auth(scopeWrite, s.handleTestWebhook))
+	mux.HandleFunc("GET /v1/webhook-deliveries", s.auth(scopeRead, s.handleListWebhookDeliveries))
+	mux.HandleFunc("GET /v1/webhook-deliveries/{id}", s.auth(scopeRead, s.handleGetWebhookDelivery))
+	mux.HandleFunc("POST /v1/webhook-deliveries/{id}/retry", s.auth(scopeWrite, s.handleRetryWebhookDelivery))
+
 	mux.HandleFunc("POST /v1/sync", s.auth(scopeWrite, s.handleSync))
 	mux.HandleFunc("POST /internal/v1/inbound", s.handleInbound)
 
@@ -150,6 +173,17 @@ const (
 	scopeAdmin = "admin"
 )
 
+// authInfo is stored in the request context by auth for handlers such as
+// /v1/me that need to describe the caller.
+type authInfo struct {
+	Name   string   `json:"name"`
+	KeyID  string   `json:"key_id,omitempty"`
+	Scopes []string `json:"scopes"`
+	APIKey bool     `json:"api_key"`
+}
+
+type authInfoKey struct{}
+
 // auth wraps a handler with bearer authentication and scope checking.
 func (s *Server) auth(scope string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -159,7 +193,8 @@ func (s *Server) auth(scope string, next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if httpx.TokenMatches(token, s.cfg.AdminToken) {
-			next(w, r)
+			info := authInfo{Name: "admin token", Scopes: []string{scopeRead, scopeWrite, scopeAdmin}}
+			next(w, r.WithContext(context.WithValue(r.Context(), authInfoKey{}, info)))
 			return
 		}
 		key, ok := s.st.APIKeyByHash(store.HashToken(token))
@@ -172,8 +207,17 @@ func (s *Server) auth(scope string, next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		s.st.TouchAPIKey(key.ID)
-		next(w, r)
+		info := authInfo{Name: key.Name, KeyID: key.ID, Scopes: key.Scopes, APIKey: true}
+		next(w, r.WithContext(context.WithValue(r.Context(), authInfoKey{}, info)))
 	}
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	info, _ := r.Context().Value(authInfoKey{}).(authInfo)
+	if info.Scopes == nil {
+		info.Scopes = []string{}
+	}
+	httpx.WriteJSON(w, http.StatusOK, info)
 }
 
 // hasScope reports whether a key may use a scope. The admin scope implies the
@@ -400,9 +444,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body := map[string]any{
-		"status": status,
-		"agent":  agentHealth,
-		"sync":   sync,
+		"status":   status,
+		"agent":    agentHealth,
+		"sync":     sync,
+		"webhooks": s.st.WebhookStats(),
 	}
 	if agentErr != nil {
 		body["agent_error"] = agentErr.Error()
@@ -441,17 +486,30 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("# HELP vpssmtp_records Records held by the admin API.\n")
 	b.WriteString("# TYPE vpssmtp_records gauge\n")
 	for kind, n := range map[string]int{
-		"users":         stats.Users,
-		"domains":       stats.Domains,
-		"suppressions":  stats.Suppressions,
-		"bounces":       stats.Bounces,
-		"dmarc_reports": stats.DMARCReports,
-		"inbound":       stats.Inbound,
-		"messages":      stats.Messages,
-		"events":        stats.Events,
+		"users":              stats.Users,
+		"domains":            stats.Domains,
+		"suppressions":       stats.Suppressions,
+		"bounces":            stats.Bounces,
+		"dmarc_reports":      stats.DMARCReports,
+		"inbound":            stats.Inbound,
+		"messages":           stats.Messages,
+		"events":             stats.Events,
+		"webhooks":           stats.Webhooks,
+		"webhook_deliveries": stats.Deliveries,
 	} {
 		fmt.Fprintf(&b, "vpssmtp_records{kind=%q} %d\n", kind, n)
 	}
+
+	wstats := s.st.WebhookStats()
+	b.WriteString("# HELP vpssmtp_webhook_endpoints Configured webhook endpoints.\n")
+	b.WriteString("# TYPE vpssmtp_webhook_endpoints gauge\n")
+	fmt.Fprintf(&b, "vpssmtp_webhook_endpoints{state=%q} %d\n", "enabled", wstats.EnabledEndpoints)
+	fmt.Fprintf(&b, "vpssmtp_webhook_endpoints{state=%q} %d\n", "disabled", wstats.Endpoints-wstats.EnabledEndpoints)
+	b.WriteString("# HELP vpssmtp_webhook_deliveries Webhook deliveries by state.\n")
+	b.WriteString("# TYPE vpssmtp_webhook_deliveries gauge\n")
+	fmt.Fprintf(&b, "vpssmtp_webhook_deliveries{state=%q} %d\n", model.WebhookStatusPending, wstats.PendingDeliveries)
+	fmt.Fprintf(&b, "vpssmtp_webhook_deliveries{state=%q} %d\n", model.WebhookStatusDead, wstats.DeadDeliveries)
+	fmt.Fprintf(&b, "vpssmtp_webhook_deliveries{state=%q} %d\n", model.WebhookStatusSucceeded, wstats.SucceededDeliveries)
 
 	disks := []disk.Usage{}
 	if s.cfg.StateDir != "" {
@@ -496,6 +554,17 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- helpers ----------------------------------------------------------------
+
+// emit queues a webhook event. Delivery is asynchronous and failures are
+// logged without failing the API call that produced the event.
+func (s *Server) emit(eventType string, data any) {
+	if s.webhooks == nil {
+		return
+	}
+	if err := s.webhooks.Emit(eventType, data); err != nil && s.log != nil {
+		s.log.Warn("cannot queue webhook event", "event", eventType, "err", err)
+	}
+}
 
 func limitParam(r *http.Request, def, max int) int {
 	if v := r.URL.Query().Get("limit"); v != "" {

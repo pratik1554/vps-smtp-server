@@ -15,12 +15,15 @@ The token is in `.env` on the server. Requests are JSON; errors are
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/livez` | Liveness only. No authentication, no details. |
-| `GET` | `/healthz` | Full health: agent checks, last reconciliation, DKIM key status. `status` is `ok` or `degraded`. |
-| `GET` | `/metrics` | Prometheus text format: policy decisions and record counts. |
+| `GET` | `/healthz` | Full health: agent checks, last reconciliation, DKIM key status, disk usage. `status` is `ok` or `degraded`. |
+| `GET` | `/metrics` | Prometheus text format: policy decisions, record counts and disk usage (`vpssmtp_disk_used_percent`, `vpssmtp_disk_free_bytes`). |
 | `POST` | `/v1/sync` | Force a reconciliation with the mail agent. |
 
 `/healthz` answers `200` even when degraded, so that a monitor can read the
-detail instead of only the status code.
+detail instead of only the status code. The agent's `checks` include
+`disk-queue`, `disk-log` and `disk-dkim`; its `disks` list and the admin's
+`disk` object carry `used_percent`, `free_bytes` and `total_bytes`. A check
+fails when the filesystem reaches `DISK_WARN_PERCENT` (85 by default).
 
 ## Accounts
 

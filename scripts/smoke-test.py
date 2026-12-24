@@ -31,9 +31,12 @@ service, in Postfix or in Rspamd that alters what a client sees fails here.
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import json
 import os
+import re
 import smtplib
 import ssl
 import sys
@@ -134,6 +137,212 @@ def sink_text(path: str) -> str:
     except OSError as exc:
         check(f"the sink file {os.path.basename(path)} is readable", False, str(exc))
         return ""
+
+
+def sink_bytes(path: str) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        check(f"the sink file {os.path.basename(path)} is readable", False, str(exc))
+        return b""
+
+
+# --- DKIM verification -------------------------------------------------------
+# A small RFC 6376 verifier in the standard library, so the test proves the
+# signature actually validates against the domain's published key (both the
+# body hash and the RSA signature), not merely that a DKIM-Signature header
+# exists. Rspamd signs with rsa-sha256; both canonicalization modes are
+# implemented.
+
+def _dkim_b64(text: str) -> bytes:
+    return base64.b64decode("".join(text.split()))
+
+
+def _dkim_split(raw: bytes) -> tuple[list[bytes], bytes]:
+    for sep in (b"\r\n\r\n", b"\n\n"):
+        idx = raw.find(sep)
+        if idx >= 0:
+            head, body = raw[:idx], raw[idx + len(sep):]
+            break
+    else:
+        raise ValueError("message has no header/body separator")
+    head = head.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    body = body.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    headers: list[bytes] = []
+    current: bytes | None = None
+    for line in head.split(b"\r\n"):
+        if line[:1] in (b" ", b"\t") and current is not None:
+            current += b"\r\n" + line
+        else:
+            if current is not None:
+                headers.append(current)
+            current = line
+    if current is not None:
+        headers.append(current)
+    return headers, body
+
+
+def _dkim_canon_header(raw: bytes, mode: str) -> bytes:
+    if mode == "simple":
+        return raw + b"\r\n"
+    name, value = raw.split(b":", 1)
+    value = value.replace(b"\r\n", b"")
+    value = re.sub(rb"[ \t]+", b" ", value).strip(b" \t")
+    return name.strip().lower() + b":" + value + b"\r\n"
+
+
+def _dkim_canon_body(body: bytes, mode: str) -> bytes:
+    if mode == "simple":
+        if not body:
+            return b"\r\n"
+        if not body.endswith(b"\r\n"):
+            body += b"\r\n"
+        while body.endswith(b"\r\n\r\n"):
+            body = body[:-2]
+        return body
+    lines = []
+    for line in body.split(b"\r\n"):
+        lines.append(re.sub(rb"[ \t]+", b" ", line).rstrip(b" \t"))
+    while lines and lines[-1] == b"":
+        lines.pop()
+    if not lines:
+        return b"\r\n"
+    return b"\r\n".join(lines) + b"\r\n"
+
+
+def _dkim_tags(header: bytes) -> dict[str, str]:
+    value = header.split(b":", 1)[1].decode("ascii", "replace").replace("\r\n", "")
+    tags: dict[str, str] = {}
+    for part in value.split(";"):
+        if "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        key = key.strip()
+        tags[key] = re.sub(r"\s+", "", val) if key in ("b", "bh") else val.strip()
+    return tags
+
+
+def _dkim_strip_b(header: bytes) -> bytes:
+    for pattern in (rb"(;\s*b\s*=)[^;]*", rb"(:\s*b\s*=)[^;]*"):
+        regex = re.compile(pattern, re.IGNORECASE)
+        if regex.search(header):
+            return regex.sub(lambda m: m.group(1), header, count=1)
+    return header
+
+
+def _der_next(data: bytes, pos: int) -> tuple[int, bytes, int]:
+    tag = data[pos]
+    pos += 1
+    first = data[pos]
+    pos += 1
+    if first & 0x80:
+        count = first & 0x7F
+        length = int.from_bytes(data[pos:pos + count], "big")
+        pos += count
+    else:
+        length = first
+    return tag, data[pos:pos + length], pos + length
+
+
+def _rsa_key_from_spki(der: bytes) -> tuple[int, int]:
+    tag, seq, _ = _der_next(der, 0)
+    if tag != 0x30:
+        raise ValueError("public key is not a SubjectPublicKeyInfo")
+    _, _, pos = _der_next(seq, 0)  # AlgorithmIdentifier
+    tag, bit_string, _ = _der_next(seq, pos)
+    if tag != 0x03 or not bit_string or bit_string[0] != 0:
+        raise ValueError("public key has no RSA bit string")
+    tag, rsa_seq, _ = _der_next(bit_string[1:], 0)
+    if tag != 0x30:
+        raise ValueError("public key is not an RSAPublicKey")
+    tag, n_bytes, pos = _der_next(rsa_seq, 0)
+    if tag != 0x02:
+        raise ValueError("RSA modulus is not an integer")
+    tag, e_bytes, _ = _der_next(rsa_seq, pos)
+    if tag != 0x02:
+        raise ValueError("RSA exponent is not an integer")
+    return int.from_bytes(n_bytes, "big"), int.from_bytes(e_bytes, "big")
+
+
+def _rsa_verify_sha256(n: int, e: int, signature: bytes, data: bytes) -> bool:
+    size = (n.bit_length() + 7) // 8
+    if len(signature) != size:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    encoded = pow(s, e, n).to_bytes(size, "big")
+    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(data).digest()
+    padding = size - len(digest_info) - 3
+    if padding < 8:
+        return False
+    expected = b"\x00\x01" + b"\xff" * padding + b"\x00" + digest_info
+    return encoded == expected
+
+
+def verify_dkim(raw: bytes, domain: str, selector: str, dns_txt: str) -> tuple[bool, str]:
+    """Verifies the DKIM-Signature on raw against a DKIM TXT record."""
+    try:
+        headers, body = _dkim_split(raw)
+        sig_header = None
+        for header in reversed(headers):
+            if header.split(b":", 1)[0].strip().lower() == b"dkim-signature":
+                sig_header = header
+                break
+        if sig_header is None:
+            return False, "no DKIM-Signature header"
+        tags = _dkim_tags(sig_header)
+        if tags.get("v") != "1":
+            return False, f"unsupported v={tags.get('v')!r}"
+        if tags.get("a", "").lower() != "rsa-sha256":
+            return False, f"unsupported algorithm a={tags.get('a')!r}"
+        if tags.get("d", "").lower() != domain.lower():
+            return False, f"d={tags.get('d')!r}, expected {domain}"
+        if tags.get("s", "").lower() != selector.lower():
+            return False, f"s={tags.get('s')!r}, expected {selector}"
+        canon = tags.get("c", "simple/simple").lower()
+        header_mode, _, body_mode = canon.partition("/")
+        if not body_mode:
+            body_mode = "simple"
+        if header_mode not in ("simple", "relaxed") or body_mode not in ("simple", "relaxed"):
+            return False, f"unsupported canonicalization c={canon!r}"
+        if "l" in tags:
+            return False, "the verifier does not support the l= body length limit"
+
+        body_hash = base64.b64encode(hashlib.sha256(_dkim_canon_body(body, body_mode)).digest()).decode()
+        if body_hash != tags.get("bh"):
+            return False, f"body hash mismatch: computed {body_hash}, signed {tags.get('bh')}"
+
+        signed_headers = []
+        remaining = list(headers)
+        for name in (n.strip().lower() for n in tags.get("h", "").split(":") if n.strip()):
+            match = None
+            for i in range(len(remaining) - 1, -1, -1):
+                if remaining[i].split(b":", 1)[0].strip().lower() == name.encode():
+                    match = i
+                    break
+            if match is None:
+                return False, f"signed header {name!r} is missing from the message"
+            signed_headers.append(remaining.pop(match))
+
+        data = b"".join(_dkim_canon_header(h, header_mode) for h in signed_headers)
+        data += _dkim_canon_header(_dkim_strip_b(sig_header), header_mode)
+
+        public_key = None
+        for part in dns_txt.split(";"):
+            if "=" in part:
+                key, val = part.split("=", 1)
+                if key.strip() == "p":
+                    public_key = _dkim_b64(val)
+        if not public_key:
+            return False, "the DNS record has no p= public key"
+        n, e = _rsa_key_from_spki(public_key)
+        if not _rsa_verify_sha256(n, e, _dkim_b64(tags.get("b", "")), data):
+            return False, "the RSA signature does not verify"
+        return True, f"verified ({canon})"
+    except Exception as exc:  # a malformed message must fail the check, not crash
+        return False, f"verification error: {exc}"
 
 
 def flush_queue() -> None:
@@ -406,6 +615,10 @@ def main() -> int:
         check("the message is DKIM signed", "DKIM-Signature:" in raw, raw[:300])
         check(f"the signature uses d={DOMAIN}", f"d={DOMAIN}" in raw, raw[:300])
         check(f"the signature uses s={selector}", f"s={selector}" in raw, raw[:300])
+        current = api("GET", f"/v1/domains/{DOMAIN}")
+        dns_txt = next((k["dns_txt"] for k in current.get("keys", []) if k["selector"] == selector), "")
+        verified, detail = verify_dkim(sink_bytes(sink_file), DOMAIN, selector, dns_txt)
+        check("the DKIM signature verifies against the published key", verified, detail)
 
     print("\n== delivery tracking ==")
     # The policy service records the accepted recipient, the end-of-data hook
@@ -532,6 +745,9 @@ def main() -> int:
         raw = sink_text(sink_file)
         check(f"the second domain is signed with d={SECOND_DOMAIN}", f"d={SECOND_DOMAIN}" in raw, raw[:300])
         check(f"the second domain uses s={second_selector}", f"s={second_selector}" in raw, raw[:300])
+        second_txt = next((k["dns_txt"] for k in second.get("keys", []) if k["selector"] == second_selector), "")
+        verified, detail = verify_dkim(sink_bytes(sink_file), SECOND_DOMAIN, second_selector, second_txt)
+        check("the second domain's DKIM signature verifies", verified, detail)
 
     print(f"\n== per-message recipient limit ({MAX_RECIPIENTS}) ==")
     with session(LIMIT_USER, limit_pw) as smtp:
@@ -712,6 +928,21 @@ def main() -> int:
         len(active) == 1 and active[0]["selector"] == prepared["selector"],
         activated,
     )
+
+    # The agent writes dkim_selectors.map before answering the API request and
+    # Rspamd watches it, so give the watcher a moment before submitting.
+    time.sleep(3)
+    rotated_message = build_message(f"sender@{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+                                    "after the DKIM rotation")
+    rotated_sink = wait_for_accepted(
+        MAIN_USER, main_pw, f"sender@{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}",
+        rotated_message, "a message after the DKIM rotation is accepted",
+    )
+    if rotated_sink:
+        rotated_txt = next((k["dns_txt"] for k in activated["keys"]
+                            if k["selector"] == prepared["selector"]), "")
+        verified, detail = verify_dkim(sink_bytes(rotated_sink), DOMAIN, prepared["selector"], rotated_txt)
+        check("the rotated DKIM key signs and verifies", verified, detail)
 
     print("\n== scoped API keys ==")
     key = api("POST", "/v1/api-keys", {"name": "smoke-read", "scopes": ["read"]}, expect=201)

@@ -44,6 +44,7 @@ services:
       RSPAMD_USER: _rspamd
       SINK_DIR: /var/log/mail/sink
       CERT_SYNC_INTERVAL: 30s
+      DISK_WARN_PERCENT: ${DISK_WARN_PERCENT:-85}
       TZ: ${TZ:-UTC}
     volumes:
       - ./config:/opt/config:ro
@@ -87,6 +88,7 @@ services:
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
       API_RATE_LIMIT_PER_MINUTE: ${API_RATE_LIMIT_PER_MINUTE:-300}
       BOUNCE_CORRELATION_DAYS: ${BOUNCE_CORRELATION_DAYS:-30}
+      DISK_WARN_PERCENT: ${DISK_WARN_PERCENT:-85}
       TZ: ${TZ:-UTC}
     volumes:
       - ${DATA_DIR:-/var/lib/vps-smtp}/admin:/var/lib/vps-smtp/admin

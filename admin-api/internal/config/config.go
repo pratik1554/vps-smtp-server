@@ -123,6 +123,17 @@ func envDuration(name string, def time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
+func envPercentage(name string, def float64) (float64, error) {
+	v, err := envFloat(name, def)
+	if err != nil {
+		return 0, err
+	}
+	if !(v > 0 && v <= 100) {
+		return 0, fmt.Errorf("%s must be greater than 0 and at most 100", name)
+	}
+	return v, nil
+}
+
 // Admin is the configuration of the admin API and policy service.
 type Admin struct {
 	APIListen             string
@@ -140,6 +151,7 @@ type Admin struct {
 	RetentionDays         int
 	RateLimitPerMinute    int
 	BounceCorrelationDays int
+	DiskWarnPercent       float64
 }
 
 // LoadAdmin reads the admin API configuration.
@@ -207,6 +219,9 @@ func LoadAdmin() (Admin, error) {
 	if c.BounceCorrelationDays < 0 {
 		return c, fmt.Errorf("BOUNCE_CORRELATION_DAYS must not be negative")
 	}
+	if c.DiskWarnPercent, err = envPercentage("DISK_WARN_PERCENT", 85); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
@@ -245,6 +260,9 @@ func LoadAgent() (agent.Config, error) {
 		return c, err
 	}
 	if c.TestMode, err = envBool("SMTP_TEST_MODE", false); err != nil {
+		return c, err
+	}
+	if c.DiskWarnPercent, err = envPercentage("DISK_WARN_PERCENT", 85); err != nil {
 		return c, err
 	}
 	return c, nil

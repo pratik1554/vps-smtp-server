@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/disk"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
 )
 
@@ -47,6 +49,8 @@ type Config struct {
 	SinkDir       string
 	CertInterval  time.Duration
 	TestMode      bool
+	// DiskWarnPercent is the fill percentage at which the disk checks fail.
+	DiskWarnPercent float64
 }
 
 // Agent serves the control API and owns the rendered files.
@@ -295,6 +299,34 @@ func (a *Agent) health(ctx context.Context) agentapi.Health {
 
 	checks = append(checks, a.certificateCheck())
 
+	disks := []agentapi.DiskUsage{}
+	for _, target := range []struct{ label, path string }{
+		{"disk-queue", a.cfg.PostfixQueue},
+		{"disk-log", filepath.Dir(a.cfg.MailLog)},
+		{"disk-dkim", a.cfg.DKIMDir},
+	} {
+		if target.path == "" {
+			continue
+		}
+		u, err := disk.Stat(target.path)
+		if err != nil {
+			checks = append(checks, agentapi.Check{Name: target.label, OK: false, Detail: err.Error()})
+			continue
+		}
+		disks = append(disks, agentapi.DiskUsage{
+			Path:        u.Path,
+			UsedPercent: u.UsedPercent,
+			FreeBytes:   u.FreeBytes,
+			TotalBytes:  u.TotalBytes,
+		})
+		ok := !disk.Warn(u, a.cfg.DiskWarnPercent)
+		detail := fmt.Sprintf("%.1f%% used, %s free", u.UsedPercent, disk.FormatBytes(u.FreeBytes))
+		if !ok {
+			detail += fmt.Sprintf(" (warning at %.0f%%)", a.cfg.DiskWarnPercent)
+		}
+		checks = append(checks, agentapi.Check{Name: target.label, OK: ok, Detail: detail})
+	}
+
 	status := "ok"
 	for _, c := range checks {
 		if !c.OK {
@@ -302,5 +334,5 @@ func (a *Agent) health(ctx context.Context) agentapi.Health {
 			break
 		}
 	}
-	return agentapi.Health{Status: status, Checks: checks}
+	return agentapi.Health{Status: status, Checks: checks, Disks: disks}
 }

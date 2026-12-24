@@ -20,6 +20,7 @@ import (
 
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentclient"
+	"github.com/pratik1554/vps-smtp-server/admin-api/internal/disk"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/policy"
@@ -42,6 +43,12 @@ type Config struct {
 	// BounceCorrelationDays is how far back a bounce notification may look
 	// for a matching delivery record. Zero means the default of 30 days.
 	BounceCorrelationDays int
+	// StateDir is where the SQLite database lives; its filesystem is checked
+	// against DiskWarnPercent.
+	StateDir string
+	// DiskWarnPercent marks a filesystem as too full when it reaches this
+	// percentage. Zero disables the warning.
+	DiskWarnPercent float64
 }
 
 // syncStatus is the outcome of the last reconciliation with the mail agent.
@@ -400,10 +407,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if agentErr != nil {
 		body["agent_error"] = agentErr.Error()
 	}
+	if s.cfg.StateDir != "" {
+		u, err := disk.Stat(s.cfg.StateDir)
+		if err != nil {
+			status = "degraded"
+			body["disk_error"] = err.Error()
+		} else {
+			body["disk"] = u
+			if disk.Warn(u, s.cfg.DiskWarnPercent) {
+				status = "degraded"
+			}
+		}
+		body["status"] = status
+	}
 	httpx.WriteJSON(w, http.StatusOK, body)
 }
 
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	requests, decisions := s.metrics.Snapshot()
 	stats := s.st.Stats()
 
@@ -427,8 +447,37 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		"bounces":       stats.Bounces,
 		"dmarc_reports": stats.DMARCReports,
 		"inbound":       stats.Inbound,
+		"messages":      stats.Messages,
+		"events":        stats.Events,
 	} {
 		fmt.Fprintf(&b, "vpssmtp_records{kind=%q} %d\n", kind, n)
+	}
+
+	disks := []disk.Usage{}
+	if s.cfg.StateDir != "" {
+		if u, err := disk.Stat(s.cfg.StateDir); err == nil {
+			disks = append(disks, u)
+		}
+	}
+	if health, err := s.ag.Health(r.Context()); err == nil {
+		for _, d := range health.Disks {
+			disks = append(disks, disk.Usage{
+				Path:        d.Path,
+				UsedPercent: d.UsedPercent,
+				FreeBytes:   d.FreeBytes,
+				TotalBytes:  d.TotalBytes,
+			})
+		}
+	}
+	b.WriteString("# HELP vpssmtp_disk_used_percent Percentage of the filesystem used, counting space unavailable to new writers.\n")
+	b.WriteString("# TYPE vpssmtp_disk_used_percent gauge\n")
+	for _, u := range disks {
+		fmt.Fprintf(&b, "vpssmtp_disk_used_percent{path=%q} %g\n", u.Path, u.UsedPercent)
+	}
+	b.WriteString("# HELP vpssmtp_disk_free_bytes Bytes still available on the filesystem.\n")
+	b.WriteString("# TYPE vpssmtp_disk_free_bytes gauge\n")
+	for _, u := range disks {
+		fmt.Fprintf(&b, "vpssmtp_disk_free_bytes{path=%q} %d\n", u.Path, u.FreeBytes)
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

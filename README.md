@@ -165,9 +165,13 @@ SMTP reply for every refusal: unauthenticated relay, mail to a mailbox at your
 own domain, an envelope sender or `From:` header the account may not use, a
 message over the recipient limit, the daily quota, and a suppressed recipient.
 It also checks that AUTH is hidden before STARTTLS, that a submitted message is
-DKIM signed with the right domain and selector, that only a confirmed 5.1.1
-bounce suppresses an address, and that DKIM rotation works. CI runs the same
-test on every push.
+DKIM signed and that the signature verifies cryptographically (body hash and
+RSA signature against the domain's published key), that bounce
+suppression only happens for a verified 5.1.1 bounce, that delivery records
+reach `delivered` with lifecycle events, and that API keys are scoped and
+revocable. CI runs the same test on every push, followed by
+`scripts/test-recovery.sh`, which exercises backup, restore, rollback and
+restart recovery against the live stack (`sudo` is required).
 
 Useful variables: `SMOKE_DOMAIN`, `SMOKE_SECOND_DOMAIN`, `SMOKE_RECIPIENT_DOMAIN`
 (must have a real MX record, which is why it defaults to `gmail.com`) and

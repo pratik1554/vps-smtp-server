@@ -68,6 +68,7 @@ jobs:
           COMPOSE_PROFILES=
           SMTP_TEST_MODE=true
           SMTP_MAX_RECIPIENTS=2
+          DISK_WARN_PERCENT=95
           EOF
           mkdir -p /tmp/vps-smtp-data/admin /tmp/vps-smtp-log
           sudo chown -R 10001:10001 /tmp/vps-smtp-data/admin
@@ -82,6 +83,9 @@ jobs:
           SMOKE_MAX_RECIPIENTS: "2"
           SMOKE_RECIPIENT_DOMAIN: gmail.com
         run: python3 scripts/smoke-test.py
+
+      - name: backup, restore and restart recovery
+        run: sudo env PATH="$PATH" HOME="$HOME" bash scripts/test-recovery.sh
 
       - name: logs
         if: failure()

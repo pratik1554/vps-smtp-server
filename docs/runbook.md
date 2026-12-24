@@ -174,6 +174,13 @@ sudo ./scripts/backup.sh
 sudo ./scripts/restore.sh /var/backups/vps-smtp/vps-smtp-<timestamp>.tar.gz
 ```
 
+The admin API keeps its state in SQLite (WAL mode). `backup.sh` does not copy
+the live database files: it runs `smtp-admin snapshot` inside the admin
+container, which uses SQLite `VACUUM INTO` to take a transactionally consistent
+snapshot (including transactions still in the WAL) while the stack is running.
+If the stack is stopped, a one-off container takes the same snapshot. The rest
+of the state (`mail/`, `dkim/`, `.env`) is copied as-is.
+
 The backup is written atomically with a `.sha256` checksum beside it, which
 restore verifies before touching anything. The archive contains `.env`, so it
 holds the admin and agent tokens. Store it somewhere only root can read, or
@@ -184,8 +191,54 @@ sudo BACKUP_PASSPHRASE='<long passphrase>' ./scripts/backup.sh
 sudo BACKUP_PASSPHRASE='<same passphrase>' ./scripts/restore.sh /var/backups/vps-smtp/vps-smtp-<timestamp>.tar.gz.enc
 ```
 
-Restore stops the stack first and refuses to continue if it cannot, then
-places the state under the `DATA_DIR` recorded in the archived `.env`.
+Restore verifies and stages the archive before stopping the stack. It refuses
+to continue if the checksum fails or the stack cannot be stopped, and if the
+swap or `docker compose up` fails it rolls back: the previous state directories
+and `.env` are put back and the previous stack is started again. The destination
+directory is taken from the `DATA_DIR` recorded in the archived `.env`, so
+restoring onto a host with a different layout still lands in the right place.
+
+`scripts/test-recovery.sh` exercises all of this end to end on a running test
+stack: a backup while the stack is stopped and one while it is writing, plain
+and encrypted archives, a corrupted archive being refused, a fault injected
+after the swap (which must roll back), restore from the encrypted archive and
+recovery across a restart. CI runs it after the smoke test.
+
+## Monitoring, metrics and disk alerts
+
+`GET /healthz` reports `ok` or `degraded`; the mail agent checks Postfix, the
+Dovecot auth socket, the Rspamd milter, the TLS certificate and the filesystems
+behind the queue, log and DKIM directories, while the admin API checks its own
+state filesystem. When a filesystem reaches `DISK_WARN_PERCENT` (85 by
+default), the corresponding `disk-*` check fails and `/healthz` turns
+`degraded`. The disk checks carry the used percentage and free space, and
+`/metrics` exports:
+
+```text
+vpssmtp_disk_used_percent{path="/var/lib/vps-smtp/admin"} 12.3
+vpssmtp_disk_free_bytes{path="/var/lib/vps-smtp/admin"} 42123415552
+vpssmtp_disk_used_percent{path="/var/spool/postfix"} 4.1
+vpssmtp_disk_used_percent{path="/var/log/mail"} 9.8
+vpssmtp_disk_used_percent{path="/var/lib/rspamd/dkim"} 3.2
+```
+
+Example Prometheus alert rule (the metric paths are inside the containers; use
+a `/healthz` blackbox probe to alert on `status != ok` as well):
+
+```yaml
+groups:
+  - name: vps-smtp
+    rules:
+      - alert: VpsSmtpDiskAlmostFull
+        expr: vpssmtp_disk_used_percent{job="vps-smtp"} >= 85
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "vps-smtp filesystem {{ $labels.path }} is {{ $value }}% full"
+```
+
+Use a read-scoped API key for Prometheus (`POST /v1/api-keys` with
+`{"name": "prometheus", "scopes": ["read"]}`); the key is shown once.
 
 ## Upgrade
 
@@ -207,4 +260,5 @@ The mail queue and DKIM keys live on volumes and survive a rebuild.
 | Mail leaves unsigned | `GET /healthz` shows the DKIM key status; the agent reports `missing` or `mismatch` |
 | TLS errors on 587 | The certificate is still self-signed; Caddy has not delivered one. Check `docker compose logs caddy` |
 | Nothing reaches Gmail | `./scripts/healthcheck.sh`, then the PTR and SPF checks in its output |
+| Health says `degraded` with a `disk-*` check | A filesystem crossed `DISK_WARN_PERCENT`; free space on the queue, log, DKIM or state volume |
 | Fail2ban bans a legitimate host | `fail2ban-client status vps-smtp-sasl`, then `fail2ban-client set vps-smtp-sasl unbanip <ip>` |

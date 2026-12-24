@@ -78,10 +78,19 @@ type Check struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// DiskUsage reports how full the filesystem holding a directory is.
+type DiskUsage struct {
+	Path        string  `json:"path"`
+	UsedPercent float64 `json:"used_percent"`
+	FreeBytes   uint64  `json:"free_bytes"`
+	TotalBytes  uint64  `json:"total_bytes"`
+}
+
 // Health is the agent's self report.
 type Health struct {
-	Status string  `json:"status"`
-	Checks []Check `json:"checks"`
+	Status string      `json:"status"`
+	Checks []Check     `json:"checks"`
+	Disks  []DiskUsage `json:"disks,omitempty"`
 }
 
 // DeliveryEvent is one per-recipient delivery result from the mail log.

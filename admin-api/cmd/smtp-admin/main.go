@@ -25,13 +25,49 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(healthcheck())
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "healthcheck":
+			os.Exit(healthcheck())
+		case "snapshot":
+			if err := snapshot(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "smtp-admin snapshot: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "smtp-admin: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// snapshot writes a transactionally consistent copy of the state database:
+//
+//	smtp-admin snapshot <state-dir> <output|->
+//
+// backup.sh runs it inside the admin container so the archive never contains a
+// torn copy of a live SQLite database.
+func snapshot(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: smtp-admin snapshot <state-dir> <output|->")
+	}
+	if args[1] == "-" {
+		return store.SnapshotTo(args[0], os.Stdout)
+	}
+	f, err := os.OpenFile(args[1], os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := store.SnapshotTo(args[0], f); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func run() error {
@@ -46,6 +82,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open state: %w", err)
 	}
+	defer st.Close()
 
 	ag := agentclient.New(cfg.AgentURL, cfg.AgentToken)
 	pol := policy.New(st, logger, policy.Options{
@@ -61,6 +98,8 @@ func run() error {
 		DefaultQuota:          cfg.DefaultQuota,
 		RateLimitPerMinute:    cfg.RateLimitPerMinute,
 		BounceCorrelationDays: cfg.BounceCorrelationDays,
+		StateDir:              cfg.StateDir,
+		DiskWarnPercent:       cfg.DiskWarnPercent,
 	}, st, ag, pol.Metrics(), logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

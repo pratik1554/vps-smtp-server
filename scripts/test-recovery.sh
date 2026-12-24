@@ -35,8 +35,9 @@ has_user() {
 }
 
 wait_healthy() {
-	local i body
-	for i in $(seq 1 90); do
+	local body attempt=0
+	while [ "$attempt" -lt 90 ]; do
+		attempt=$((attempt + 1))
 		body=$(curl -fsS --max-time 3 -H "Authorization: Bearer ${ADMIN_TOKEN:?}" \
 			http://127.0.0.1:8080/healthz 2>/dev/null) || body=""
 		if grep -q '"status":"ok"' <<<"$body"; then

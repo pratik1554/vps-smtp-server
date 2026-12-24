@@ -127,6 +127,8 @@ if health=$(api_call GET /healthz 2>/dev/null); then
 		fail "the admin API reports status=$status"
 		printf '%s' "$health" | jq -r '.agent.checks[]? | "        agent \(.name): \(if .ok then "ok" else "FAILED" end) \(.detail // "")"'
 		printf '%s' "$health" | jq -r '.sync.warnings[]? | "        warning: \(.)"'
+		printf '%s' "$health" | jq -r '.disk? // empty | "        admin state disk: \(.used_percent)% used, \(.free_bytes) bytes free"'
+		printf '%s' "$health" | jq -r '.disk_error? // empty | "        admin state disk error: \(.)"'
 	fi
 
 	keys=$(printf '%s' "$health" | jq -r '.sync.keys // {} | to_entries[] | select(.value != "ok") | "\(.key) is \(.value)"')

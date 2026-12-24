@@ -314,16 +314,22 @@ def verify_dkim(raw: bytes, domain: str, selector: str, dns_txt: str) -> tuple[b
         if body_hash != tags.get("bh"):
             return False, f"body hash mismatch: computed {body_hash}, signed {tags.get('bh')}"
 
+        signed_names = [n.strip().lower() for n in tags.get("h", "").split(":") if n.strip()]
+        if not signed_names:
+            return False, "the signature lists no signed headers"
         signed_headers = []
         remaining = list(headers)
-        for name in (n.strip().lower() for n in tags.get("h", "").split(":") if n.strip()):
+        for name in signed_names:
             match = None
             for i in range(len(remaining) - 1, -1, -1):
                 if remaining[i].split(b":", 1)[0].strip().lower() == name.encode():
                     match = i
                     break
             if match is None:
-                return False, f"signed header {name!r} is missing from the message"
+                # RFC 6376 oversigning: Rspamd adds one extra h= entry for
+                # every (o)/(x) header, without hashing anything for it. A
+                # listed name with no remaining field contributes nothing.
+                continue
             signed_headers.append(remaining.pop(match))
 
         data = b"".join(_dkim_canon_header(h, header_mode) for h in signed_headers)

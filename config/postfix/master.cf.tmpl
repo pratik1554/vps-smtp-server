@@ -66,10 +66,13 @@ scache        unix        -       -      n      -      1       scache
 # Intake for our own domains: bounce notifications, DMARC aggregate reports and
 # mail to postmaster@/abuse@. The agent forwards the message to the admin API,
 # which parses and stores it. Exit status 75 defers, anything else bounces.
-bouncepipe    unix        -       -      n      -      -       pipe
+# The pipe(8) daemon requires privileges (master(5)), so the unprivileged
+# column is explicitly "n"; with the default it fatals with
+# "service bouncepipe requires privileged operation" and nothing is delivered.
+bouncepipe    unix        -       n      n      -      -       pipe
     flags=Rq user=nobody argv=/usr/local/bin/smtp-agent deliver ${sender} ${recipient}
 
 # Used only when SMTP_TEST_MODE=true, which points default_transport here so
 # that nothing leaves the machine during integration tests.
-testsink      unix        -       -      n      -      -       pipe
+testsink      unix        -       n      n      -      -       pipe
     flags=Rq user=nobody argv=/usr/local/bin/smtp-agent sink ${sender} ${recipient}

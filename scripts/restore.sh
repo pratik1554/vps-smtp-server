@@ -83,7 +83,7 @@ chmod 0600 "$REPO_ROOT/.env"
 
 for dir in admin mail dkim; do
 	if [ -d "$work/$dir" ]; then
-		rm -rf "$restore_data_dir/$dir"
+		rm -rf "${restore_data_dir:?}/$dir"
 		cp -a "$work/$dir" "$restore_data_dir/$dir"
 		log "restored $restore_data_dir/$dir"
 	fi

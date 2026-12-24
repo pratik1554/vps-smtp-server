@@ -78,6 +78,10 @@ func Sink(cfg Config, sender, recipient string, body io.Reader) int {
 	if err := os.WriteFile(base+".eml", data, 0o644); err != nil {
 		return exitTempFail
 	}
+	// Postfix runs pipe commands with a restrictive umask, which would leave
+	// the file unreadable by the operator (or the smoke test) who owns the
+	// sink directory. State the mode explicitly.
+	_ = os.Chmod(base+".eml", 0o644)
 	meta, err := json.MarshalIndent(map[string]string{
 		"sender":      sender,
 		"recipient":   recipient,
@@ -89,5 +93,6 @@ func Sink(cfg Config, sender, recipient string, body io.Reader) int {
 	if err := os.WriteFile(base+".json", meta, 0o644); err != nil {
 		return exitTempFail
 	}
+	_ = os.Chmod(base+".json", 0o644)
 	return exitOK
 }

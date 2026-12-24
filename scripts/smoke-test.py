@@ -123,6 +123,16 @@ def sink_snapshot() -> set:
     return set(os.listdir(SINK_DIR)) if os.path.isdir(SINK_DIR) else set()
 
 
+def sink_text(path: str) -> str:
+    """Reads a sink message, recording a failure instead of raising."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError as exc:
+        check(f"the sink file {os.path.basename(path)} is readable", False, str(exc))
+        return ""
+
+
 def flush_queue() -> None:
     """Asks Postfix to attempt delivery now instead of at the next scan."""
     try:
@@ -378,8 +388,7 @@ def main() -> int:
     )
     check("the message reached the sink", sink_file is not None, SINK_DIR)
     if sink_file:
-        with open(sink_file, encoding="utf-8", errors="replace") as handle:
-            raw = handle.read()
+        raw = sink_text(sink_file)
         check("the message body arrived", "hello from the smoke test" in raw)
         check("the message is DKIM signed", "DKIM-Signature:" in raw, raw[:300])
         check(f"the signature uses d={DOMAIN}", f"d={DOMAIN}" in raw, raw[:300])
@@ -433,8 +442,7 @@ def main() -> int:
         subdomain, "a subdomain From header is accepted",
     )
     if sink_file:
-        with open(sink_file, encoding="utf-8", errors="replace") as handle:
-            raw = handle.read()
+        raw = sink_text(sink_file)
         check(f"the subdomain message is signed with d={DOMAIN}", f"d={DOMAIN}" in raw, raw[:300])
 
     print("\n== sender domain rules ==")
@@ -481,8 +489,7 @@ def main() -> int:
         other_message, "the second domain account can send",
     )
     if sink_file:
-        with open(sink_file, encoding="utf-8", errors="replace") as handle:
-            raw = handle.read()
+        raw = sink_text(sink_file)
         check(f"the second domain is signed with d={SECOND_DOMAIN}", f"d={SECOND_DOMAIN}" in raw, raw[:300])
         check(f"the second domain uses s={second_selector}", f"s={second_selector}" in raw, raw[:300])
 

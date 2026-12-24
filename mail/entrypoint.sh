@@ -46,6 +46,10 @@ rm -f /run/rsyslogd.pid
 for queue_dir in active bounce corrupt defer deferred hold incoming maildrop private public saved trace; do
 	mkdir -p "/var/spool/postfix/$queue_dir"
 done
+# The distribution's rsyslog snippet adds a syslog socket inside the queue
+# directory. Without the directory rsyslogd logs an error on every start.
+mkdir -p /var/spool/postfix/dev
+chown postfix:postfix /var/spool/postfix/dev || true
 mkdir -p /var/lib/postfix
 
 # rsyslog drops privileges to the syslog user after startup. Without this it
@@ -153,14 +157,27 @@ fi
 # match postfix-files: queue directories are 0730, maildrop is setgid postdrop
 # so that postdrop(1) can write dropped mail into it.
 for queue_dir in active bounce corrupt defer deferred hold incoming private saved trace; do
-	chown -R postfix:postfix "/var/spool/postfix/$queue_dir" || true
+	chown -R postfix:postfix "/var/spool/postfix/$queue_dir" ||
+		log "WARNING: cannot chown /var/spool/postfix/$queue_dir"
 	chmod 0730 "/var/spool/postfix/$queue_dir" || true
 done
-chown postfix:postdrop /var/spool/postfix/public /var/spool/postfix/maildrop || true
+chown postfix:postdrop /var/spool/postfix/public /var/spool/postfix/maildrop ||
+	log "WARNING: cannot chown the public and maildrop directories"
 chmod 2755 /var/spool/postfix/public || true
 chmod 2730 /var/spool/postfix/maildrop || true
 
-postfix check || log "postfix check reported problems"
+# Say what we ended up with: a queue directory that the postfix-owned daemons
+# cannot use shows up as undelivered mail, which is otherwise hard to diagnose
+# from outside the container.
+queue_state=$(stat -c '%U:%G %a %n' /var/spool/postfix/active /var/spool/postfix/incoming \
+	/var/spool/postfix/maildrop /var/spool/postfix/public 2>&1 | tr '\n' ';')
+log "queue ownership: $queue_state"
+
+if ! check_out=$(postfix check 2>&1); then
+	log "postfix check reported problems: $check_out"
+elif [ -n "$check_out" ]; then
+	log "postfix check: $check_out"
+fi
 
 # --- supervise ---------------------------------------------------------------
 pids=()

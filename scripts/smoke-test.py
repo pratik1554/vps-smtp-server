@@ -123,6 +123,14 @@ def sink_snapshot() -> set:
     return set(os.listdir(SINK_DIR)) if os.path.isdir(SINK_DIR) else set()
 
 
+def flush_queue() -> None:
+    """Asks Postfix to attempt delivery now instead of at the next scan."""
+    try:
+        api("POST", "/v1/queue/flush", {}, expect=202)
+    except AssertionError as exc:
+        check("the queue can be flushed", False, str(exc))
+
+
 def build_message(from_header: str | None, to_addr: str, subject: str,
                   body: str = "hello from the smoke test\r\n") -> str:
     headers = []
@@ -291,7 +299,8 @@ def wait_for_accepted(username: str, password: str, sender: str, recipient: str,
     before = sink_snapshot()
     stage, reply = deliver_until_accepted(username, password, sender, recipient, message)
     check(name, stage == "data" and reply[0] == 250, f"got {reply_text(reply)!r}")
-    return wait_for_sink(before)
+    flush_queue()
+    return wait_for_sink(before, timeout=120)
 
 
 # --- test body ---------------------------------------------------------------
@@ -414,15 +423,9 @@ def main() -> int:
         "5.7.1 From header domain <evil.test> is not authorized for this account",
     )
 
-    no_from = build_message(None, f"recipient@{RECIPIENT_DOMAIN}", "no from header")
-    stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
-                           f"recipient@{RECIPIENT_DOMAIN}", no_from)
-    expect_reply(
-        "a message without a From header is refused",
-        reply,
-        554,
-        "5.7.1 Message has no valid From header address",
-    )
+    # A message without a From: header is not tested: Postfix's cleanup server
+    # synthesizes one from the envelope sender, which the policy service has
+    # already authorized, so Rspamd never sees an empty From.
 
     subdomain = build_message(f"news@sub.{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}", "subdomain")
     sink_file = wait_for_accepted(
@@ -538,6 +541,7 @@ def main() -> int:
                         smtp.rcpt(f"bounces@{DOMAIN}"), 250)
             expect_code(f"bounce for {recipient}: the message is accepted",
                         smtp.data(build_dsn(recipient, status, diagnostic)), 250)
+    flush_queue()
 
     wanted = {recipient for recipient, _, _ in bounces}
 
@@ -589,21 +593,23 @@ def main() -> int:
         "address is suppressed after a previous bounce",
     )
 
-    with session(MAIN_USER, main_pw) as smtp:
-        replies = rcpt_replies(smtp, f"sender@{DOMAIN}", [
-            f"full@{RECIPIENT_DOMAIN}",
-            f"blocked@{RECIPIENT_DOMAIN}",
-            f"temp@{RECIPIENT_DOMAIN}",
-        ])
-        for recipient, reply in zip(
-            (f"full@{RECIPIENT_DOMAIN}", f"blocked@{RECIPIENT_DOMAIN}", f"temp@{RECIPIENT_DOMAIN}"),
-            replies,
-        ):
+    # One transaction per recipient: the container under test enforces a small
+    # per-message recipient limit, and three RCPT commands in one transaction
+    # would trip it instead of the suppression list.
+    for recipient in (
+        f"full@{RECIPIENT_DOMAIN}",
+        f"blocked@{RECIPIENT_DOMAIN}",
+        f"temp@{RECIPIENT_DOMAIN}",
+    ):
+        with session(MAIN_USER, main_pw) as smtp:
+            expect_code("MAIL FROM is accepted", smtp.mail(f"sender@{DOMAIN}"), 250)
+            reply = smtp.rcpt(recipient)
             check(f"{recipient} is still mailable", reply[0] == 250, reply_text(reply))
-        expect_code("the transaction can be reset", smtp.rset(), 250)
+            expect_code("the transaction can be reset", smtp.rset(), 250)
 
     print("\n== DMARC intake ==")
     deliver_inbound("noreply@remote.test", f"dmarc@{DOMAIN}", build_dmarc(), "DMARC report")
+    flush_queue()
 
     reports = wait_for(lambda: api("GET", "/v1/dmarc/reports?limit=10"), lambda r: len(r) > 0)
     check("the DMARC report was stored", bool(reports), reports)
@@ -611,8 +617,10 @@ def main() -> int:
         check("the reporting organisation was parsed", reports[0]["org_name"] == "remote.test", reports[0])
 
     print("\n== queue, logs and DKIM rotation ==")
+    flush_queue()
     queue = api("GET", "/v1/queue")
     check("the queue endpoint answers", isinstance(queue, list), queue)
+    check("the queue is empty after the test", queue == [], queue)
 
     logs = api("GET", "/v1/logs?lines=50")
     check("the log endpoint answers", isinstance(logs.get("lines"), list), logs)
@@ -627,6 +635,15 @@ def main() -> int:
         len(active) == 1 and active[0]["selector"] == prepared["selector"],
         activated,
     )
+
+    if failures:
+        print("\n== diagnostics ==")
+        print("queue:")
+        for entry in api("GET", "/v1/queue"):
+            print(f"  {entry}")
+        print("last mail log lines:")
+        for line in api("GET", "/v1/logs?lines=300").get("lines", []):
+            print(f"  {line}")
 
     print(f"\n{failures} failure(s)")
     return 1 if failures else 0

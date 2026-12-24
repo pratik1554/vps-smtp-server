@@ -9,6 +9,10 @@
 -- From: header, and any From: domain outside the account's list are rejected.
 -- The check runs as a prefilter so it happens before DKIM signing, and the
 -- dkim_signing configuration refuses mismatches as a second line of defense.
+--
+-- A message without a From: header never reaches this rule: Postfix's cleanup
+-- server fills one in from the envelope sender, which the policy service has
+-- already checked against the account.
 
 local lua_util = require "lua_util"
 

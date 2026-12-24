@@ -379,9 +379,19 @@ def main() -> int:
         )
 
     print("\n== authentication requires TLS ==")
-    with smtplib.SMTP("127.0.0.1", 587, timeout=30) as smtp:
-        smtp.ehlo("smoke.test")
-        check("AUTH is not offered before STARTTLS", "auth" not in smtp.esmtp_features, smtp.esmtp_features)
+    # Creating the accounts above reloads Postfix; a connection that lands in
+    # the middle of a reload can be closed before the greeting, so retry.
+    features = None
+    for _ in range(10):
+        try:
+            with smtplib.SMTP("127.0.0.1", 587, timeout=30) as smtp:
+                smtp.ehlo("smoke.test")
+                features = dict(smtp.esmtp_features)
+            break
+        except (smtplib.SMTPServerDisconnected, ConnectionError, OSError):
+            time.sleep(2)
+    check("AUTH is not offered before STARTTLS",
+          features is not None and "auth" not in features, features)
 
     print("\n== authenticated submission and DKIM ==")
     message = build_message(f"sender@{DOMAIN}", f"recipient@{RECIPIENT_DOMAIN}", "smoke test")
@@ -729,17 +739,37 @@ def main() -> int:
             check("a revoked key is rejected", False, str(exc))
 
     if failures:
-        print("\n== diagnostics ==")
-        print("queue:")
-        for entry in api("GET", "/v1/queue"):
-            print(f"  {entry}")
-        print("last mail log lines:")
-        for line in api("GET", "/v1/logs?lines=300").get("lines", []):
-            print(f"  {line}")
+        dump_diagnostics()
 
     print(f"\n{failures} failure(s)")
     return 1 if failures else 0
 
 
+def dump_diagnostics() -> None:
+    """Prints the queue and the tail of the mail log, best effort."""
+    print("\n== diagnostics ==")
+    try:
+        print("queue:")
+        for entry in api("GET", "/v1/queue"):
+            print(f"  {entry}")
+    except Exception as exc:  # diagnostics must never mask the real failure
+        print(f"  cannot read the queue: {exc}")
+    try:
+        print("last mail log lines:")
+        for line in api("GET", "/v1/logs?lines=300").get("lines", []):
+            print(f"  {line}")
+    except Exception as exc:
+        print(f"  cannot read the mail log: {exc}")
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        # An unexpected exception is a failure too; dump the state that
+        # explains it instead of a bare traceback.
+        import traceback
+
+        traceback.print_exc()
+        dump_diagnostics()
+        sys.exit(1)

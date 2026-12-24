@@ -57,6 +57,14 @@ smtpd_relay_restrictions =
     permit_sasl_authenticated
     reject_unauth_destination
 
+# The submission services run this restriction at end of data (see master.cf).
+# It is a class because a master.cf "-o" override cannot contain whitespace,
+# and the policy service endpoint needs one. The policy service never rejects
+# here: it only learns which queue id Postfix assigned, so that delivery
+# results from the mail log can be attached to the right delivery record.
+smtpd_restriction_classes = eod_policy
+eod_policy = check_policy_service inet:127.0.0.1:9090
+
 # Fail closed: if the policy service is unreachable, mail is deferred and
 # retried rather than accepted without the checks.
 smtpd_policy_service_timeout = 10s

@@ -52,14 +52,15 @@ func run() error {
 		Hostname: cfg.SMTPHostname,
 	})
 	srv := api.New(api.Config{
-		AdminToken:         cfg.AdminToken,
-		InternalToken:      cfg.InternalToken,
-		SMTPHostname:       cfg.SMTPHostname,
-		PrimaryDomain:      cfg.PrimaryDomain,
-		PublicIP:           cfg.PublicIP,
-		SelectorPrefix:     cfg.SelectorPrefix,
-		DefaultQuota:       cfg.DefaultQuota,
-		RateLimitPerMinute: cfg.RateLimitPerMinute,
+		AdminToken:            cfg.AdminToken,
+		InternalToken:         cfg.InternalToken,
+		SMTPHostname:          cfg.SMTPHostname,
+		PrimaryDomain:         cfg.PrimaryDomain,
+		PublicIP:              cfg.PublicIP,
+		SelectorPrefix:        cfg.SelectorPrefix,
+		DefaultQuota:          cfg.DefaultQuota,
+		RateLimitPerMinute:    cfg.RateLimitPerMinute,
+		BounceCorrelationDays: cfg.BounceCorrelationDays,
 	}, st, ag, pol.Metrics(), logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -127,6 +128,9 @@ func reconcileLoop(ctx context.Context, srv *api.Server, st *store.Store, logger
 	for {
 		if err := srv.Reconcile(ctx); err != nil {
 			logger.Warn("cannot push state to the mail agent", "err", err)
+		}
+		if err := srv.SyncDelivery(ctx); err != nil {
+			logger.Debug("cannot read delivery events", "err", err)
 		}
 		st.PruneCounters(time.Now(), 7)
 		if retentionDays > 0 && time.Since(lastPrune) > time.Hour {

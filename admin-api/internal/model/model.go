@@ -135,18 +135,27 @@ func (d *Domain) EffectiveDailyLimit(now time.Time) int {
 	}
 }
 
-// Suppression is an address that hard-bounced and must not be mailed again.
+// Suppression is an address that must not be mailed again from one sending
+// domain. Domain scopes the entry so that a bounce for one tenant can never
+// stop another tenant's mail; Source records whether it came from a verified
+// bounce or was added by hand, and MessageID links it to the delivery record
+// the bounce referred to.
 type Suppression struct {
-	Email  string    `json:"email"`
-	Reason string    `json:"reason"`
-	Status string    `json:"status"`
-	At     time.Time `json:"at"`
+	Domain    string    `json:"domain"`
+	Email     string    `json:"email"`
+	Reason    string    `json:"reason"`
+	Status    string    `json:"status"`
+	Source    string    `json:"source,omitempty"`
+	MessageID string    `json:"message_id,omitempty"`
+	At        time.Time `json:"at"`
 }
 
 // BounceFailure is one recipient of a delivery status notification.
 // Category classifies the failure (user_unknown, permanent, temporary or
 // unknown) and Suppress reports whether it suppressed the recipient. Only
-// user_unknown (5.1.1) suppresses; Hard is true for any 5.x.x status.
+// user_unknown (5.1.1) suppresses; Hard is true for any 5.x.x status. Verified
+// reports whether the failure could be correlated with a message this server
+// actually accepted; an unverified failure never suppresses.
 type BounceFailure struct {
 	FinalRecipient string `json:"final_recipient"`
 	Action         string `json:"action"`
@@ -155,6 +164,8 @@ type BounceFailure struct {
 	Hard           bool   `json:"hard"`
 	Category       string `json:"category,omitempty"`
 	Suppress       bool   `json:"suppress"`
+	Verified       bool   `json:"verified"`
+	MessageID      string `json:"message_id,omitempty"`
 }
 
 // Bounce is a parsed delivery status notification.
@@ -192,6 +203,61 @@ type InboundMessage struct {
 	Subject    string    `json:"subject,omitempty"`
 	Size       int       `json:"size"`
 	RelatedID  string    `json:"related_id,omitempty"`
+}
+
+// Delivery record statuses and event types.
+const (
+	StatusSubmitted = "submitted"
+	StatusQueued    = "queued"
+	StatusDelivered = "delivered"
+	StatusDeferred  = "deferred"
+	StatusBounced   = "bounced"
+
+	EventSubmitted  = "submitted"
+	EventQueued     = "queued"
+	EventDelivered  = "delivered"
+	EventDeferred   = "deferred"
+	EventBounced    = "bounced"
+	EventSuppressed = "suppressed"
+)
+
+// Message is one accepted recipient of a submission: the unit delivery is
+// tracked and correlated on. Token is an opaque identifier a client may embed
+// in the envelope sender (bounces+<token>@<domain>) so that a bounce can be
+// matched to this exact record.
+type Message struct {
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Account   string    `json:"account"`
+	Sender    string    `json:"sender"`
+	Domain    string    `json:"domain"`
+	Recipient string    `json:"recipient"`
+	Status    string    `json:"status"`
+	QueueID   string    `json:"queue_id,omitempty"`
+	Session   string    `json:"-"`
+	Token     string    `json:"bounce_token,omitempty"`
+}
+
+// Event is one step in the lifecycle of a delivery record.
+type Event struct {
+	ID        string    `json:"id"`
+	MessageID string    `json:"message_id"`
+	At        time.Time `json:"at"`
+	Type      string    `json:"type"`
+	Recipient string    `json:"recipient,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
+	QueueID   string    `json:"queue_id,omitempty"`
+}
+
+// APIKey is a scoped credential for the admin API. The token itself is only
+// shown once, at creation; only its hash is stored.
+type APIKey struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Scopes     []string  `json:"scopes"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastUsedAt time.Time `json:"last_used_at,omitempty"`
 }
 
 // NormalizeDomain lowercases a domain and strips the trailing root label.

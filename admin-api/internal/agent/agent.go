@@ -54,7 +54,8 @@ type Agent struct {
 	cfg Config
 	log *slog.Logger
 
-	mu sync.Mutex
+	mu         sync.Mutex
+	deliveries *deliveryReader
 }
 
 // New builds an agent.
@@ -75,6 +76,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/queue/{id}", a.auth(a.handleQueueDelete))
 	mux.HandleFunc("POST /v1/queue/flush", a.auth(a.handleQueueFlush))
 	mux.HandleFunc("GET /v1/logs", a.auth(a.handleLogs))
+	mux.HandleFunc("GET /v1/delivery", a.auth(a.handleDelivery))
 	return mux
 }
 
@@ -244,6 +246,26 @@ func (a *Agent) handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"lines": out})
+}
+
+// handleDelivery returns the per-recipient delivery results Postfix logged
+// since the previous call. The admin API turns them into delivery events.
+func (a *Agent) handleDelivery(w http.ResponseWriter, r *http.Request) {
+	limit := 500
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 5000 {
+			limit = n
+		}
+	}
+	events, err := a.delivery(limit)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if events == nil {
+		events = []agentapi.DeliveryEvent{}
+	}
+	httpx.WriteJSON(w, http.StatusOK, events)
 }
 
 // --- helpers ----------------------------------------------------------------

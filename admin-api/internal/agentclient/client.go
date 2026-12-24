@@ -124,3 +124,11 @@ func (c *Client) Logs(ctx context.Context, lines int) ([]string, error) {
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/v1/logs?lines=%d", lines), nil, &out)
 	return out.Lines, err
 }
+
+// Delivery returns the delivery results the agent has read from the mail log
+// since the previous call.
+func (c *Client) Delivery(ctx context.Context, limit int) ([]agentapi.DeliveryEvent, error) {
+	var events []agentapi.DeliveryEvent
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/v1/delivery?limit=%d", limit), nil, &events)
+	return events, err
+}

@@ -70,7 +70,10 @@ def api(method: str, path: str, body: object = None, expect: int = 200) -> objec
     token = os.environ.get("ADMIN_TOKEN")
     if not token:
         raise SystemExit("ADMIN_TOKEN is not set")
+    return api_as(token, method, path, body, expect)
 
+
+def api_as(token: str, method: str, path: str, body: object = None, expect: int = 200) -> object:
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(API + path, data=data, method=method)
     request.add_header("Authorization", "Bearer " + token)
@@ -394,6 +397,33 @@ def main() -> int:
         check(f"the signature uses d={DOMAIN}", f"d={DOMAIN}" in raw, raw[:300])
         check(f"the signature uses s={selector}", f"s={selector}" in raw, raw[:300])
 
+    print("\n== delivery tracking ==")
+    # The policy service records the accepted recipient, the end-of-data hook
+    # links the Postfix queue id, and the agent reads the delivery result from
+    # the mail log, so the record must reach "delivered".
+    tracked_recipient = f"recipient@{RECIPIENT_DOMAIN}"
+    tracked = wait_for(
+        lambda: api("GET", "/v1/messages?limit=100"),
+        lambda msgs: any(m["recipient"] == tracked_recipient and m["status"] == "delivered" for m in msgs),
+        timeout=180,
+    )
+    record = next((m for m in tracked if m["recipient"] == tracked_recipient
+                   and m["status"] == "delivered"), None)
+    check("the delivered message is tracked", record is not None, tracked[:3])
+    if record:
+        events = api("GET", f"/v1/messages/{record['id']}/events")
+        types = {e["type"] for e in events}
+        check("the lifecycle events were recorded",
+              {"submitted", "queued", "delivered"}.issubset(types), sorted(types))
+        check("the record carries a bounce token", bool(record.get("bounce_token")), record)
+        check("the record is linked to a queue id", bool(record.get("queue_id")), record)
+
+    delivery_stats = api("GET", "/v1/stats/delivery")
+    check("delivery statistics are reported", delivery_stats.get("delivered", 0) >= 1, delivery_stats)
+    domain_stats = api("GET", "/v1/stats/domains")
+    check("per-domain statistics are reported",
+          any(entry["domain"] == DOMAIN for entry in domain_stats), domain_stats)
+
     print("\n== the From header must belong to the account ==")
     spoofed = build_message("spoof@evil.test", f"recipient@{RECIPIENT_DOMAIN}", "spoofed")
     stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
@@ -540,6 +570,15 @@ def main() -> int:
         (f"blocked@{RECIPIENT_DOMAIN}", "5.7.1", "550 5.7.1 Message rejected by policy"),
         (f"temp@{RECIPIENT_DOMAIN}", "4.2.2", "452 4.2.2 Mailbox full"),
     ]
+    # A bounce may only change suppression state when it can be tied to a
+    # message this server accepted, so each recipient is mailed first.
+    for recipient, _, _ in bounces:
+        body = build_message(f"sender@{DOMAIN}", recipient, "bounce correlation")
+        stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}", recipient, body)
+        check(f"a message to {recipient} is accepted", stage == "data" and reply[0] == 250,
+              reply_text(reply))
+    flush_queue()
+
     with inbound_session() as smtp:
         for recipient, status, diagnostic in bounces:
             expect_code(f"bounce for {recipient}: MAIL FROM is accepted",
@@ -548,6 +587,15 @@ def main() -> int:
                         smtp.rcpt(f"bounces@{DOMAIN}"), 250)
             expect_code(f"bounce for {recipient}: the message is accepted",
                         smtp.data(build_dsn(recipient, status, diagnostic)), 250)
+        # A notification for a recipient this server never mailed must be
+        # recorded but must not suppress anything.
+        expect_code("unverified bounce: MAIL FROM is accepted",
+                    smtp.mail("MAILER-DAEMON@remote.test"), 250)
+        expect_code("unverified bounce: RCPT TO is accepted",
+                    smtp.rcpt(f"bounces@{DOMAIN}"), 250)
+        expect_code("unverified bounce: the message is accepted",
+                    smtp.data(build_dsn(f"never-mailed@{RECIPIENT_DOMAIN}", "5.1.1",
+                                        "550 5.1.1 User unknown")), 250)
     flush_queue()
 
     wanted = {recipient for recipient, _, _ in bounces}
@@ -577,16 +625,28 @@ def main() -> int:
         check(f"{status} for {recipient} has hard={hard}", failure["hard"] is hard, failure)
         check(f"{status} for {recipient} has suppress={suppress}", failure["suppress"] is suppress, failure)
         check(f"{status} for {recipient} has category {category}", failure["category"] == category, failure)
+        check(f"{status} for {recipient} was correlated with a sent message",
+              failure.get("verified") is True and bool(failure.get("message_id")), failure)
+
+    unverified = found.get(f"never-mailed@{RECIPIENT_DOMAIN}")
+    if unverified is None:
+        check("the unverified bounce was stored", False, sorted(found))
+    else:
+        check("an unverified bounce is recorded but not verified",
+              unverified.get("verified") is False and not unverified.get("message_id"), unverified)
 
     suppressions = wait_for(
-        lambda: api("GET", "/v1/suppressions?limit=50"),
+        lambda: api("GET", f"/v1/suppressions?domain={DOMAIN}&limit=50"),
         lambda s: any(entry["email"] == f"gone@{RECIPIENT_DOMAIN}" for entry in s),
         timeout=60,
     )
     emails = {entry["email"] for entry in suppressions}
-    check("the 5.1.1 bounce suppressed the address", f"gone@{RECIPIENT_DOMAIN}" in emails, suppressions)
-    check("5.2.2 and 5.7.1 did not suppress", not (emails & {
+    check("the verified 5.1.1 bounce suppressed the address", f"gone@{RECIPIENT_DOMAIN}" in emails, suppressions)
+    check("the suppression is scoped to the sending domain",
+          all(entry.get("domain") == DOMAIN for entry in suppressions), suppressions)
+    check("5.2.2, 5.7.1 and the unverified bounce did not suppress", not (emails & {
         f"full@{RECIPIENT_DOMAIN}", f"blocked@{RECIPIENT_DOMAIN}", f"temp@{RECIPIENT_DOMAIN}",
+        f"never-mailed@{RECIPIENT_DOMAIN}",
     }), suppressions)
 
     stage, reply = deliver(MAIN_USER, main_pw, f"sender@{DOMAIN}",
@@ -642,6 +702,31 @@ def main() -> int:
         len(active) == 1 and active[0]["selector"] == prepared["selector"],
         activated,
     )
+
+    print("\n== scoped API keys ==")
+    key = api("POST", "/v1/api-keys", {"name": "smoke-read", "scopes": ["read"]}, expect=201)
+    key_token = key.get("token", "")
+    check("an API key was issued", bool(key_token), key)
+    if key_token:
+        api_as(key_token, "GET", "/v1/users")
+        check("a read key may read", True)
+        try:
+            api_as(key_token, "POST", "/v1/users",
+                   {"username": f"nope@{DOMAIN}", "domains": [DOMAIN]}, expect=403)
+            check("a read key may not write", True)
+        except AssertionError as exc:
+            check("a read key may not write", False, str(exc))
+        try:
+            api_as(key_token, "GET", "/v1/api-keys", expect=403)
+            check("a read key may not manage keys", True)
+        except AssertionError as exc:
+            check("a read key may not manage keys", False, str(exc))
+        api("DELETE", f"/v1/api-keys/{key['id']}", expect=204)
+        try:
+            api_as(key_token, "GET", "/v1/users", expect=401)
+            check("a revoked key is rejected", True)
+        except AssertionError as exc:
+            check("a revoked key is rejected", False, str(exc))
 
     if failures:
         print("\n== diagnostics ==")

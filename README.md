@@ -94,6 +94,32 @@ policy service is even asked.
 If the policy service cannot answer, mail is deferred and retried rather than
 accepted unchecked.
 
+## Delivery tracking and verified bounces
+
+Every accepted recipient is recorded as a delivery record with its lifecycle
+(`submitted` → `queued` → `delivered` / `deferred` / `bounced`), and the
+end-of-data policy hook links the Postfix queue id so that results read from
+the mail log land on the right record:
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/messages?limit=50
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/messages/<id>/events
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/stats/delivery
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/stats/domains
+```
+
+A bounce notification is unauthenticated, so it may only change suppression
+state when it can be tied to a message this server actually accepted: either
+through the bounce token a client puts in the envelope sender
+(`bounces+<token>@<domain>`, taken from the record's `bounce_token`) or by
+matching the recipient against recent delivery records of the sending domain
+(`BOUNCE_CORRELATION_DAYS`, 30 by default). An unverified bounce is still
+stored, with `verified: false`, and never suppresses. Suppressions are scoped
+to the sending domain, so one tenant's bounce cannot stop another tenant's mail.
+
+State lives in a single SQLite database (WAL mode) in the state directory; a
+state directory written by an older version is imported once on start.
+
 ## Repository layout
 
 ```text

@@ -26,6 +26,7 @@ func newTestServer(t *testing.T, userLimit, domainLimit int) (*Server, *store.St
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	if err := st.UpsertDomain(model.Domain{
 		Name: "example.com",
 		Keys: []model.DKIMKey{{
@@ -248,6 +249,7 @@ func TestDomainQuotaIsEnforced(t *testing.T) {
 func TestSuppressedRecipientIsRejectedWithoutUsingQuota(t *testing.T) {
 	srv, st := newTestServer(t, 2, 10)
 	if err := st.AddSuppression(model.Suppression{
+		Domain: "example.com",
 		Email:  "Gone@Elsewhere.Test",
 		Reason: "user unknown (5.1.1)",
 		Status: "5.1.1",
@@ -291,6 +293,79 @@ func TestSuppressedRecipientIsRejectedWithoutUsingQuota(t *testing.T) {
 	})
 	if got := srv.decide(other); got != "dunno" {
 		t.Fatalf("unrelated account: got %q, want dunno", got)
+	}
+}
+
+func TestAcceptedSubmissionIsRecordedAndLinkedToTheQueue(t *testing.T) {
+	srv, st := newTestServer(t, 0, 0)
+
+	attrs := request(map[string]string{
+		"sasl_username":  "sender@example.com",
+		"sender":         "a@example.com",
+		"recipient":      "b@elsewhere.test",
+		"client_address": "127.0.0.1",
+		"client_port":    "4321",
+	})
+	if got := srv.decide(attrs); got != "dunno" {
+		t.Fatalf("submission = %q, want dunno", got)
+	}
+
+	messages := st.Messages(store.MessageFilter{Limit: 10})
+	if len(messages) != 1 {
+		t.Fatalf("recorded %d delivery records, want 1", len(messages))
+	}
+	msg := messages[0]
+	if msg.Recipient != "b@elsewhere.test" || msg.Domain != "example.com" || msg.Status != model.StatusSubmitted {
+		t.Errorf("unexpected record: %+v", msg)
+	}
+	if msg.Token == "" {
+		t.Error("a delivery record must carry a bounce token")
+	}
+	if events := st.Events(msg.ID, 10); len(events) != 1 || events[0].Type != model.EventSubmitted {
+		t.Errorf("events = %+v, want one submitted event", events)
+	}
+
+	// The end-of-data query links the queue id Postfix assigned.
+	eod := request(map[string]string{
+		"protocol_state": "END-OF-MESSAGE",
+		"sasl_username":  "sender@example.com",
+		"client_address": "127.0.0.1",
+		"client_port":    "4321",
+		"queue_id":       "ABC123",
+	})
+	if got := srv.decide(eod); got != "dunno" {
+		t.Fatalf("end of data = %q, want dunno", got)
+	}
+	linked, ok := st.MatchMessageByQueue("ABC123", "b@elsewhere.test")
+	if !ok || linked.ID != msg.ID {
+		t.Errorf("queue id was not linked: %+v (ok=%v)", linked, ok)
+	}
+	if events := st.Events(msg.ID, 10); len(events) != 2 || events[1].Type != model.EventQueued {
+		t.Errorf("events after end of data = %+v, want a queued event", events)
+	}
+}
+
+func TestEndOfDataNeverDecides(t *testing.T) {
+	srv, _ := newTestServer(t, 0, 0)
+
+	// An end-of-data query for an unknown session must not reserve quota or
+	// reject anything.
+	attrs := request(map[string]string{
+		"protocol_state": "END-OF-MESSAGE",
+		"sasl_username":  "sender@example.com",
+		"sender":         "a@example.com",
+		"recipient":      "b@elsewhere.test",
+		"queue_id":       "ZZZ999",
+	})
+	if got := srv.decide(attrs); got != "dunno" {
+		t.Fatalf("end of data = %q, want dunno", got)
+	}
+	if got := srv.decide(request(map[string]string{
+		"sasl_username": "sender@example.com",
+		"sender":        "a@example.com",
+		"recipient":     "b@elsewhere.test",
+	})); got != "dunno" {
+		t.Fatalf("submission after end of data = %q, want dunno (no quota was reserved)", got)
 	}
 }
 

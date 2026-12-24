@@ -125,20 +125,21 @@ func envDuration(name string, def time.Duration) (time.Duration, error) {
 
 // Admin is the configuration of the admin API and policy service.
 type Admin struct {
-	APIListen          string
-	PolicyListen       string
-	StateDir           string
-	AdminToken         string
-	InternalToken      string
-	AgentURL           string
-	AgentToken         string
-	SMTPHostname       string
-	PrimaryDomain      string
-	PublicIP           string
-	SelectorPrefix     string
-	DefaultQuota       model.Quota
-	RetentionDays      int
-	RateLimitPerMinute int
+	APIListen             string
+	PolicyListen          string
+	StateDir              string
+	AdminToken            string
+	InternalToken         string
+	AgentURL              string
+	AgentToken            string
+	SMTPHostname          string
+	PrimaryDomain         string
+	PublicIP              string
+	SelectorPrefix        string
+	DefaultQuota          model.Quota
+	RetentionDays         int
+	RateLimitPerMinute    int
+	BounceCorrelationDays int
 }
 
 // LoadAdmin reads the admin API configuration.
@@ -199,6 +200,12 @@ func LoadAdmin() (Admin, error) {
 	}
 	if c.RateLimitPerMinute < 0 {
 		return c, fmt.Errorf("API_RATE_LIMIT_PER_MINUTE must not be negative")
+	}
+	if c.BounceCorrelationDays, err = envInt("BOUNCE_CORRELATION_DAYS", 30); err != nil {
+		return c, err
+	}
+	if c.BounceCorrelationDays < 0 {
+		return c, fmt.Errorf("BOUNCE_CORRELATION_DAYS must not be negative")
 	}
 	return c, nil
 }

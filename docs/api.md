@@ -86,19 +86,46 @@ domain is not being signed correctly.
 | `POST` | `/v1/queue/flush` | Ask Postfix to retry everything now. |
 | `GET` | `/v1/logs?lines=200` | The last lines of the mail log (maximum 5000). |
 
+## Delivery tracking
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/v1/messages?domain=&account=&status=&limit=` | Delivery records, newest first. Each has `status` (`submitted`, `queued`, `delivered`, `deferred`, `bounced`), `queue_id` and a `bounce_token`. |
+| `GET` | `/v1/messages/{id}` | One delivery record. |
+| `GET` | `/v1/messages/{id}/events` | The lifecycle events of one record. |
+| `GET` | `/v1/stats/delivery?days=7` | Counts by status over the period. |
+| `GET` | `/v1/stats/domains?days=7` | Per-domain submitted/delivered/deferred/bounced counts. |
+
 ## Inbound mail
 
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/v1/inbound` | Every message that reached the intake, newest first. |
-| `GET` | `/v1/bounces` | Parsed delivery status notifications. Each failure has `status`, `hard`, `category` (`user_unknown`, `permanent`, `temporary`, `unknown`) and `suppress`. |
-| `GET` | `/v1/suppressions` | Addresses suppressed by a confirmed 5.1.1 bounce. |
-| `DELETE` | `/v1/suppressions/{email}` | Remove an address from the suppression list. |
+| `GET` | `/v1/inbound/{id}/raw` | The stored raw message of an intake record. |
+| `GET` | `/v1/bounces` | Parsed delivery status notifications. Each failure has `status`, `hard`, `category` (`user_unknown`, `permanent`, `temporary`, `unknown`), `suppress`, `verified` and `message_id`. |
+| `GET` | `/v1/suppressions?domain=` | Suppressed addresses, optionally for one sending domain. |
+| `POST` | `/v1/suppressions` | Add a suppression by hand: `{"domain": "...", "email": "...", "reason": "..."}`. |
+| `DELETE` | `/v1/suppressions/{email}?domain=` | Remove an address from the suppression list (all domains without `domain`). |
 | `GET` | `/v1/dmarc/reports` | Metadata of the DMARC aggregate reports received. |
+
+A bounce failure only suppresses an address when it was verified against a
+delivery record of that sending domain; otherwise it is stored with
+`verified: false` and changes nothing.
 
 `POST /internal/v1/inbound` is the endpoint the mail agent uses to hand over an
 intake message. It is authenticated with the `INTERNAL_TOKEN` header rather
 than the admin token and is not meant for direct use.
+
+## API keys
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/v1/api-keys` | Scoped API keys (never the token itself). |
+| `POST` | `/v1/api-keys` | Issue a key: `{"name": "...", "scopes": ["read"]}`. The token is returned once. |
+| `DELETE` | `/v1/api-keys/{id}` | Revoke a key. |
+
+Scopes are `read`, `write` (implies `read`) and `admin` (implies both, and is
+required for key management). The `ADMIN_TOKEN` keeps full access.
 
 ## Status codes
 
@@ -107,7 +134,8 @@ than the admin token and is not meant for direct use.
 | `200`, `201`, `202`, `204` | Success |
 | `400` | Invalid input, or the mail agent refused the request |
 | `401` | Missing or wrong bearer token |
-| `404` | No such account, domain or suppression |
+| `403` | The API key does not have the scope this endpoint needs |
+| `404` | No such account, domain, message or suppression |
 | `409` | The record already exists, or the state does not allow the operation |
 | `429` | Rate limit exceeded for this client IP (see `API_RATE_LIMIT_PER_MINUTE`); honour `Retry-After` |
 | `502` | The mail agent is unreachable; the change was stored and will be retried |

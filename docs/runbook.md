@@ -135,9 +135,37 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/suppressions/user
 ```
 
 Removing a suppression is the right move after the address has been fixed or
-when it was added by mistake. Only a confirmed 5.1.1 "user unknown" bounce
-adds an address; a 5.2.2 mailbox-full or 5.7.1 policy rejection is recorded in
-`/v1/bounces` with `suppress: false` and leaves the address mailable.
+when it was added by mistake. Only a confirmed 5.1.1 "user unknown" bounce that
+was verified against a message this server accepted adds an address; a 5.2.2
+mailbox-full or 5.7.1 policy rejection is recorded in `/v1/bounces` with
+`suppress: false`, and a notification for a recipient that was never mailed is
+recorded with `verified: false`. Both leave the address mailable. Add a
+suppression by hand with
+`POST /v1/suppressions {"domain": "...", "email": "...", "reason": "..."}`.
+
+## Delivery tracking
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/messages?limit=50
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/messages/<id>/events
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/stats/delivery
+curl -H "Authorization: Bearer $ADMIN_TOKEN" $API/v1/stats/domains
+```
+
+A record that stays `submitted` means the end-of-data policy query or the mail
+log is not reaching the admin API; check `docker compose logs -f admin-api`.
+Delivery history, intake records and audit lines are pruned after
+`RETENTION_DAYS` (30 by default).
+
+## API keys
+
+```bash
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"monitoring","scopes":["read"]}' $API/v1/api-keys
+```
+
+The token is shown once. Use `read` for dashboards and monitoring, `write` for
+automation that must change state, and `admin` only for key management.
 
 ## Backup and restore
 

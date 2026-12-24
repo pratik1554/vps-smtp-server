@@ -39,6 +39,9 @@ type Config struct {
 	// RateLimitPerMinute caps requests per client IP per minute. Zero
 	// disables the limiter.
 	RateLimitPerMinute int
+	// BounceCorrelationDays is how far back a bounce notification may look
+	// for a matching delivery record. Zero means the default of 30 days.
+	BounceCorrelationDays int
 }
 
 // syncStatus is the outcome of the last reconciliation with the mail agent.
@@ -74,43 +77,56 @@ func New(cfg Config, st *store.Store, ag *agentclient.Client, metrics *policy.Me
 }
 
 // Handler returns the HTTP handler. Everything except the liveness probe
-// requires the admin bearer token; the intake endpoint uses its own shared
-// secret, because the mail agent is not an administrator.
+// requires a bearer credential: the admin token (full access) or a scoped API
+// key. The intake endpoint uses its own shared secret, because the mail agent
+// is not an administrator.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /livez", s.handleLive)
-	mux.HandleFunc("GET /healthz", s.auth(s.handleHealth))
-	mux.HandleFunc("GET /metrics", s.auth(s.handleMetrics))
+	mux.HandleFunc("GET /healthz", s.auth(scopeRead, s.handleHealth))
+	mux.HandleFunc("GET /metrics", s.auth(scopeRead, s.handleMetrics))
 
-	mux.HandleFunc("GET /v1/users", s.auth(s.handleListUsers))
-	mux.HandleFunc("POST /v1/users", s.auth(s.handleCreateUser))
-	mux.HandleFunc("PUT /v1/users/{username}", s.auth(s.handleUpdateUser))
-	mux.HandleFunc("DELETE /v1/users/{username}", s.auth(s.handleDeleteUser))
-	mux.HandleFunc("POST /v1/users/{username}/password", s.auth(s.handleRotatePassword))
+	mux.HandleFunc("GET /v1/users", s.auth(scopeRead, s.handleListUsers))
+	mux.HandleFunc("POST /v1/users", s.auth(scopeWrite, s.handleCreateUser))
+	mux.HandleFunc("PUT /v1/users/{username}", s.auth(scopeWrite, s.handleUpdateUser))
+	mux.HandleFunc("DELETE /v1/users/{username}", s.auth(scopeWrite, s.handleDeleteUser))
+	mux.HandleFunc("POST /v1/users/{username}/password", s.auth(scopeWrite, s.handleRotatePassword))
 
-	mux.HandleFunc("GET /v1/domains", s.auth(s.handleListDomains))
-	mux.HandleFunc("POST /v1/domains", s.auth(s.handleCreateDomain))
-	mux.HandleFunc("GET /v1/domains/{domain}", s.auth(s.handleGetDomain))
-	mux.HandleFunc("DELETE /v1/domains/{domain}", s.auth(s.handleDeleteDomain))
-	mux.HandleFunc("PUT /v1/domains/{domain}/quota", s.auth(s.handleSetQuota))
-	mux.HandleFunc("GET /v1/domains/{domain}/dns", s.auth(s.handleDomainDNS))
-	mux.HandleFunc("GET /v1/domains/{domain}/verify", s.auth(s.handleDomainVerify))
-	mux.HandleFunc("POST /v1/domains/{domain}/dkim/prepare", s.auth(s.handleDKIMPrepare))
-	mux.HandleFunc("POST /v1/domains/{domain}/dkim/activate", s.auth(s.handleDKIMActivate))
+	mux.HandleFunc("GET /v1/domains", s.auth(scopeRead, s.handleListDomains))
+	mux.HandleFunc("POST /v1/domains", s.auth(scopeWrite, s.handleCreateDomain))
+	mux.HandleFunc("GET /v1/domains/{domain}", s.auth(scopeRead, s.handleGetDomain))
+	mux.HandleFunc("DELETE /v1/domains/{domain}", s.auth(scopeWrite, s.handleDeleteDomain))
+	mux.HandleFunc("PUT /v1/domains/{domain}/quota", s.auth(scopeWrite, s.handleSetQuota))
+	mux.HandleFunc("GET /v1/domains/{domain}/dns", s.auth(scopeRead, s.handleDomainDNS))
+	mux.HandleFunc("GET /v1/domains/{domain}/verify", s.auth(scopeRead, s.handleDomainVerify))
+	mux.HandleFunc("POST /v1/domains/{domain}/dkim/prepare", s.auth(scopeWrite, s.handleDKIMPrepare))
+	mux.HandleFunc("POST /v1/domains/{domain}/dkim/activate", s.auth(scopeWrite, s.handleDKIMActivate))
 
-	mux.HandleFunc("GET /v1/queue", s.auth(s.handleQueue))
-	mux.HandleFunc("DELETE /v1/queue/{id}", s.auth(s.handleQueueDelete))
-	mux.HandleFunc("POST /v1/queue/flush", s.auth(s.handleQueueFlush))
-	mux.HandleFunc("GET /v1/logs", s.auth(s.handleLogs))
+	mux.HandleFunc("GET /v1/queue", s.auth(scopeRead, s.handleQueue))
+	mux.HandleFunc("DELETE /v1/queue/{id}", s.auth(scopeWrite, s.handleQueueDelete))
+	mux.HandleFunc("POST /v1/queue/flush", s.auth(scopeWrite, s.handleQueueFlush))
+	mux.HandleFunc("GET /v1/logs", s.auth(scopeRead, s.handleLogs))
 
-	mux.HandleFunc("GET /v1/bounces", s.auth(s.handleBounces))
-	mux.HandleFunc("GET /v1/suppressions", s.auth(s.handleSuppressions))
-	mux.HandleFunc("DELETE /v1/suppressions/{email}", s.auth(s.handleDeleteSuppression))
-	mux.HandleFunc("GET /v1/dmarc/reports", s.auth(s.handleDMARCReports))
-	mux.HandleFunc("GET /v1/inbound", s.auth(s.handleInboundList))
+	mux.HandleFunc("GET /v1/bounces", s.auth(scopeRead, s.handleBounces))
+	mux.HandleFunc("GET /v1/suppressions", s.auth(scopeRead, s.handleSuppressions))
+	mux.HandleFunc("POST /v1/suppressions", s.auth(scopeWrite, s.handleCreateSuppression))
+	mux.HandleFunc("DELETE /v1/suppressions/{email}", s.auth(scopeWrite, s.handleDeleteSuppression))
+	mux.HandleFunc("GET /v1/dmarc/reports", s.auth(scopeRead, s.handleDMARCReports))
+	mux.HandleFunc("GET /v1/inbound", s.auth(scopeRead, s.handleInboundList))
+	mux.HandleFunc("GET /v1/inbound/{id}/raw", s.auth(scopeRead, s.handleInboundRaw))
 
-	mux.HandleFunc("POST /v1/sync", s.auth(s.handleSync))
+	mux.HandleFunc("GET /v1/messages", s.auth(scopeRead, s.handleMessages))
+	mux.HandleFunc("GET /v1/messages/{id}", s.auth(scopeRead, s.handleMessage))
+	mux.HandleFunc("GET /v1/messages/{id}/events", s.auth(scopeRead, s.handleMessageEvents))
+	mux.HandleFunc("GET /v1/stats/delivery", s.auth(scopeRead, s.handleDeliveryStats))
+	mux.HandleFunc("GET /v1/stats/domains", s.auth(scopeRead, s.handleDomainStats))
+
+	mux.HandleFunc("GET /v1/api-keys", s.auth(scopeAdmin, s.handleListAPIKeys))
+	mux.HandleFunc("POST /v1/api-keys", s.auth(scopeAdmin, s.handleCreateAPIKey))
+	mux.HandleFunc("DELETE /v1/api-keys/{id}", s.auth(scopeAdmin, s.handleDeleteAPIKey))
+
+	mux.HandleFunc("POST /v1/sync", s.auth(scopeWrite, s.handleSync))
 	mux.HandleFunc("POST /internal/v1/inbound", s.handleInbound)
 
 	if s.limiter != nil {
@@ -119,14 +135,56 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+// Credential scopes. The admin token has every scope; an API key carries the
+// scopes it was created with.
+const (
+	scopeRead  = "read"
+	scopeWrite = "write"
+	scopeAdmin = "admin"
+)
+
+// auth wraps a handler with bearer authentication and scope checking.
+func (s *Server) auth(scope string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !httpx.TokenMatches(httpx.Bearer(r), s.cfg.AdminToken) {
+		token := httpx.Bearer(r)
+		if token == "" {
 			httpx.WriteError(w, http.StatusUnauthorized, "invalid or missing bearer token")
 			return
 		}
+		if httpx.TokenMatches(token, s.cfg.AdminToken) {
+			next(w, r)
+			return
+		}
+		key, ok := s.st.APIKeyByHash(store.HashToken(token))
+		if !ok {
+			httpx.WriteError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+			return
+		}
+		if !hasScope(key.Scopes, scope) {
+			httpx.WriteError(w, http.StatusForbidden, "this API key does not have the "+scope+" scope")
+			return
+		}
+		s.st.TouchAPIKey(key.ID)
 		next(w, r)
 	}
+}
+
+// hasScope reports whether a key may use a scope. The admin scope implies the
+// others, and write implies read.
+func hasScope(scopes []string, want string) bool {
+	for _, s := range scopes {
+		switch s {
+		case scopeAdmin:
+			return true
+		case scopeWrite:
+			if want == scopeRead || want == scopeWrite {
+				return true
+			}
+		case want:
+			return true
+		}
+	}
+	return false
 }
 
 // --- per-IP rate limiting ---------------------------------------------------

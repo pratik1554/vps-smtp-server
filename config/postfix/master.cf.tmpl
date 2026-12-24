@@ -10,6 +10,10 @@
 # ${SMTP_MAX_RECIPIENTS} is substituted at container start by mail/entrypoint.sh.
 # The submission services enforce the per-message recipient limit natively in
 # Postfix; the policy service no longer has to count recipients.
+#
+# The end-of-data policy query never rejects: it tells the policy service which
+# queue id Postfix assigned, so that delivery results from the mail log can be
+# attached to the right delivery record.
 # =============================================================================
 
 # service     type        private unpriv chroot wakeup maxproc command + args
@@ -25,6 +29,7 @@
     -o smtpd_sender_restrictions=reject_non_fqdn_sender,permit
     -o smtpd_recipient_restrictions=reject_non_fqdn_recipient,reject_unknown_recipient_domain,permit
     -o smtpd_recipient_limit=${SMTP_MAX_RECIPIENTS}
+    -o smtpd_end_of_data_restrictions=check_policy_service inet:127.0.0.1:9090
     -o smtpd_client_connection_count_limit=10
 
 465           inet        n       -      n      -      -       smtpd
@@ -37,6 +42,7 @@
     -o smtpd_sender_restrictions=reject_non_fqdn_sender,permit
     -o smtpd_recipient_restrictions=reject_non_fqdn_recipient,reject_unknown_recipient_domain,permit
     -o smtpd_recipient_limit=${SMTP_MAX_RECIPIENTS}
+    -o smtpd_end_of_data_restrictions=check_policy_service inet:127.0.0.1:9090
     -o smtpd_client_connection_count_limit=10
 
 pickup        unix        n       -      n      60     1       pickup

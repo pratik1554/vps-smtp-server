@@ -1,14 +1,11 @@
 package api
 
 import (
-	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/agentapi"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/httpx"
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/model"
-	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 )
 
 // The queue and log endpoints are thin proxies onto the mail agent, which is
@@ -63,28 +60,6 @@ func (s *Server) handleBounces(w http.ResponseWriter, r *http.Request) {
 		bounces = []model.Bounce{}
 	}
 	httpx.WriteJSON(w, http.StatusOK, bounces)
-}
-
-func (s *Server) handleSuppressions(w http.ResponseWriter, r *http.Request) {
-	suppressions := s.st.Suppressions(limitParam(r, 100, 10000))
-	if suppressions == nil {
-		suppressions = []model.Suppression{}
-	}
-	httpx.WriteJSON(w, http.StatusOK, suppressions)
-}
-
-func (s *Server) handleDeleteSuppression(w http.ResponseWriter, r *http.Request) {
-	email := strings.ToLower(strings.TrimSpace(r.PathValue("email")))
-	if err := s.st.DeleteSuppression(email); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "address is not suppressed")
-			return
-		}
-		httpx.WriteError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.st.Audit("suppression.delete", "api", map[string]any{"email": email})
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleDMARCReports(w http.ResponseWriter, r *http.Request) {

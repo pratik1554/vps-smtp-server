@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,11 +14,89 @@ import (
 	"github.com/pratik1554/vps-smtp-server/admin-api/internal/store"
 )
 
+func TestAPIKeyScopes(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if err := st.AddAPIKey(model.APIKey{ID: "k-read", Name: "reader", Scopes: []string{"read"}},
+		store.HashToken("read-token")); err != nil {
+		t.Fatalf("add read key: %v", err)
+	}
+	if err := st.AddAPIKey(model.APIKey{ID: "k-write", Name: "writer", Scopes: []string{"write"}},
+		store.HashToken("write-token")); err != nil {
+		t.Fatalf("add write key: %v", err)
+	}
+
+	s := New(Config{AdminToken: "secret"}, st, nil, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := s.Handler()
+
+	call := func(token, method, path string) int {
+		req := httptest.NewRequest(method, path, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if got := call("read-token", http.MethodGet, "/v1/users"); got != http.StatusOK {
+		t.Errorf("read key on a read endpoint = %d, want 200", got)
+	}
+	if got := call("read-token", http.MethodPost, "/v1/users"); got != http.StatusForbidden {
+		t.Errorf("read key on a write endpoint = %d, want 403", got)
+	}
+	if got := call("write-token", http.MethodGet, "/v1/users"); got != http.StatusOK {
+		t.Errorf("write key on a read endpoint = %d, want 200 (write implies read)", got)
+	}
+	if got := call("read-token", http.MethodGet, "/v1/api-keys"); got != http.StatusForbidden {
+		t.Errorf("read key on the key endpoint = %d, want 403", got)
+	}
+	if got := call("nonsense", http.MethodGet, "/v1/users"); got != http.StatusUnauthorized {
+		t.Errorf("unknown token = %d, want 401", got)
+	}
+	if got := call("secret", http.MethodGet, "/v1/api-keys"); got != http.StatusOK {
+		t.Errorf("admin token on the key endpoint = %d, want 200", got)
+	}
+
+	// A key can be issued and then revoked; the token works only while it exists.
+	created := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/api-keys", strings.NewReader(`{"name":"ci","scopes":["read"]}`))
+	req.Header.Set("Authorization", "Bearer secret")
+	handler.ServeHTTP(created, req)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create key = %d: %s", created.Code, created.Body.String())
+	}
+	var body struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &body); err != nil || body.Token == "" {
+		t.Fatalf("create key response = %s", created.Body.String())
+	}
+	if got := call(body.Token, http.MethodGet, "/v1/users"); got != http.StatusOK {
+		t.Errorf("new key on a read endpoint = %d, want 200", got)
+	}
+	deleted := httptest.NewRecorder()
+	delReq := httptest.NewRequest(http.MethodDelete, "/v1/api-keys/"+body.ID, nil)
+	delReq.Header.Set("Authorization", "Bearer secret")
+	handler.ServeHTTP(deleted, delReq)
+	if deleted.Code != http.StatusNoContent {
+		t.Fatalf("delete key = %d", deleted.Code)
+	}
+	if got := call(body.Token, http.MethodGet, "/v1/users"); got != http.StatusUnauthorized {
+		t.Errorf("revoked key = %d, want 401", got)
+	}
+}
+
 func TestRateLimitReturns429(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	s := New(Config{AdminToken: "secret", RateLimitPerMinute: 2}, st, nil, nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	handler := s.Handler()
@@ -55,6 +134,7 @@ func TestRateLimitDisabledByZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	s := New(Config{AdminToken: "secret"}, st, nil, nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if s.limiter != nil {
@@ -67,6 +147,7 @@ func TestDesiredStateResolvesAllowedDomains(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	for _, d := range []model.Domain{
 		{Name: "example.com", Keys: []model.DKIMKey{{Selector: "s1", Active: true}}, CreatedAt: now},

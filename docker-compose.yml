@@ -86,6 +86,7 @@ services:
       DEFAULT_RAMP_GROWTH: ${DEFAULT_RAMP_GROWTH:-1.5}
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
       API_RATE_LIMIT_PER_MINUTE: ${API_RATE_LIMIT_PER_MINUTE:-300}
+      BOUNCE_CORRELATION_DAYS: ${BOUNCE_CORRELATION_DAYS:-30}
       TZ: ${TZ:-UTC}
     volumes:
       - ${DATA_DIR:-/var/lib/vps-smtp}/admin:/var/lib/vps-smtp/admin

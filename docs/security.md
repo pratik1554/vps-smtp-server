@@ -39,6 +39,21 @@ the rule were disabled.
 defers the message (`smtpd_policy_service_default_action = 451`). Mail is
 retried rather than accepted without the sender-domain and quota checks.
 
+**Bounces are verified before they suppress.** A delivery status notification
+arrives unauthenticated, so anyone who can reach `bounces@<domain>` could
+otherwise suppress an arbitrary address. A failure only changes suppression
+state when it is tied to a delivery record this server created for that
+recipient and sending domain: through the bounce token in the envelope sender
+(`bounces+<token>@<domain>`) or by matching recent delivery records within
+`BOUNCE_CORRELATION_DAYS`. Unverified failures are stored with
+`verified: false` and suppress nothing, and suppressions are scoped to the
+sending domain.
+
+**Scoped API keys.** The admin token keeps full access; additional API keys
+carry `read`, `write` or `admin` scopes, are stored as SHA-256 hashes and are
+shown once at creation. A read-only key cannot change accounts, domains or
+suppressions.
+
 **No AUTH on port 25.** Authentication is disabled globally and enabled only on
 587 and 465, and `smtpd_tls_auth_only` keeps credentials off unencrypted
 connections.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // User is a submission credential to render into the Dovecot password file.
@@ -81,6 +82,15 @@ type Check struct {
 type Health struct {
 	Status string  `json:"status"`
 	Checks []Check `json:"checks"`
+}
+
+// DeliveryEvent is one per-recipient delivery result from the mail log.
+type DeliveryEvent struct {
+	At        time.Time `json:"at"`
+	QueueID   string    `json:"queue_id"`
+	Recipient string    `json:"recipient"`
+	Status    string    `json:"status"` // delivered, deferred or bounced
+	Detail    string    `json:"detail,omitempty"`
 }
 
 // FlexInt decodes a JSON value that Postfix may emit either as a number or as

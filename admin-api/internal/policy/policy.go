@@ -15,6 +15,10 @@
 //     that implement the warm-up schedule. The per-message recipient limit is
 //     enforced by Postfix itself (smtpd_recipient_limit in master.cf).
 //
+// Every accepted recipient is recorded as a delivery record, so that a later
+// bounce notification can be verified against mail this server really accepted,
+// and so that delivery events from the mail log can be attached to it.
+//
 // The service fails closed: if a decision cannot be made, mail is deferred and
 // retried rather than accepted without the checks.
 //
@@ -31,6 +35,8 @@ package policy
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -190,12 +196,48 @@ func (s *Server) decide(a map[string]string) string {
 	default:
 		return "dunno"
 	}
+	// The end-of-data hook never decides anything: it only links the queue id
+	// Postfix assigned to the delivery records created for this session.
+	switch strings.ToUpper(strings.TrimSpace(a["protocol_state"])) {
+	case "", "RCPT":
+	case "END-OF-MESSAGE", "DATA":
+		return s.endOfData(a)
+	default:
+		return "dunno"
+	}
 	user := strings.TrimSpace(a["sasl_username"])
 	recipient := strings.TrimSpace(a["recipient"])
 	if user == "" {
 		return s.inbound(recipient)
 	}
-	return s.submission(user, strings.TrimSpace(a["sender"]), recipient)
+	return s.submission(user, strings.TrimSpace(a["sender"]), recipient, sessionKey(a))
+}
+
+// sessionKey identifies one SMTP session. Postfix runs a policy client per
+// smtpd process, so the client address and port plus the authenticated user
+// are unique for the lifetime of a connection.
+func sessionKey(a map[string]string) string {
+	addr := strings.TrimSpace(a["client_address"])
+	port := strings.TrimSpace(a["client_port"])
+	user := strings.TrimSpace(a["sasl_username"])
+	if addr == "" && port == "" {
+		return ""
+	}
+	return addr + ":" + port + "|" + user
+}
+
+// endOfData attaches the queue id to the delivery records of this session.
+func (s *Server) endOfData(a map[string]string) string {
+	session := sessionKey(a)
+	queueID := strings.TrimSpace(a["queue_id"])
+	if session == "" || queueID == "" {
+		return "dunno"
+	}
+	if _, err := s.st.AttachQueueID(session, queueID); err != nil {
+		s.log.Warn("cannot attach queue id to delivery records", "err", err)
+	}
+	s.metrics.inc("submission_queued")
+	return "dunno"
 }
 
 // inbound handles unauthenticated mail on port 25.
@@ -216,7 +258,7 @@ func (s *Server) inbound(recipient string) string {
 }
 
 // submission handles authenticated mail on ports 587 and 465.
-func (s *Server) submission(user, sender, recipient string) string {
+func (s *Server) submission(user, sender, recipient, session string) string {
 	u, ok := s.st.User(user)
 	if !ok || !u.Enabled {
 		s.metrics.inc("submission_unknown_user")
@@ -254,7 +296,7 @@ func (s *Server) submission(user, sender, recipient string) string {
 		}
 	}
 
-	if s.st.Suppressed(recipient) {
+	if s.st.Suppressed(d.Name, recipient) {
 		s.metrics.inc("submission_suppressed")
 		return "550 5.1.1 address is suppressed after a previous bounce"
 	}
@@ -270,8 +312,52 @@ func (s *Server) submission(user, sender, recipient string) string {
 		return "450 4.7.1 Daily sending limit reached for " + blocked
 	}
 
+	s.recordSubmission(u.Username, sender, d.Name, recipient, session, now)
+
 	s.metrics.inc("submission_accepted")
 	return "dunno"
+}
+
+// recordSubmission stores the delivery record that later bounce notifications
+// and delivery events are correlated against. A tracking failure must never
+// refuse mail, so it is logged and counted but does not change the decision.
+func (s *Server) recordSubmission(account, sender, domain, recipient, session string, now time.Time) {
+	msg := model.Message{
+		ID:        store.NewID(),
+		CreatedAt: now,
+		Account:   account,
+		Sender:    sender,
+		Domain:    domain,
+		Recipient: recipient,
+		Status:    model.StatusSubmitted,
+		Session:   session,
+		Token:     newBounceToken(),
+	}
+	if err := s.st.RecordMessage(msg); err != nil {
+		s.metrics.inc("submission_tracking_failed")
+		s.log.Warn("cannot record the delivery", "err", err, "recipient", recipient)
+		return
+	}
+	if err := s.st.AddEvent(model.Event{
+		MessageID: msg.ID,
+		At:        now,
+		Type:      model.EventSubmitted,
+		Recipient: recipient,
+		Detail:    "accepted by the policy service",
+	}); err != nil {
+		s.log.Warn("cannot record the submission event", "err", err)
+	}
+}
+
+// newBounceToken returns the opaque identifier a client may put in the
+// envelope sender (bounces+<token>@<domain>) so that a bounce can be matched
+// to this exact delivery record.
+func newBounceToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // isOwn reports whether a domain belongs to this server: a registered sending
